@@ -52,7 +52,7 @@ async function loadBook(bookId) {
   const all = { categories: [], dishes: [], cook_logs: [], meals: [] };
   const seen = {};
   let cursor = null;
-  for (let i = 0; i < 100; i++) {
+  do {
     const res = await api.call("load", { bookId, cursor });
     Object.keys(all).forEach((name) => {
       (res[name] || []).forEach((doc) => {
@@ -62,9 +62,11 @@ async function loadBook(bookId) {
         all[name].push(doc);
       });
     });
-    if (!res.cursor) break;
+    if (res.cursor && cursor && (res.cursor.c < cursor.c || (res.cursor.c === cursor.c && res.cursor.skip <= cursor.skip))) {
+      throw new Error("云端读取位置没有前进，请重新打开小本本");
+    }
     cursor = res.cursor;
-  }
+  } while (cursor);
   return all;
 }
 

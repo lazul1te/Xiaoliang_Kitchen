@@ -7,7 +7,7 @@ const db = require("./db");
 const book = require("./book");
 const storage = require("../utils/storage");
 const { normalizeDish } = require("../utils/dish");
-const { normalizeLog, sortLogs } = require("../utils/log");
+const { normalizeLog, sortLogs, cookedAtForMeal } = require("../utils/log");
 const { normalizeMeal } = require("../utils/meal");
 
 const CACHE_KEY = "cloud_cache";
@@ -148,10 +148,12 @@ function setCategories(list) {
 // 「做过几次」「上次做」直接按做菜记录算，跟记录页永远对得上
 function statsByDish() {
   const map = {};
-  current().logs.forEach((l) => {
+  const { logs, meals } = current();
+  const byId = new Map(meals.map((meal) => [meal._id, meal]));
+  logs.forEach((l) => {
     const s = map[l.dishId] || (map[l.dishId] = { count: 0, last: 0 });
     s.count += 1;
-    if (l.cookedAt > s.last) s.last = l.cookedAt;
+    s.last = Math.max(s.last, cookedAtForMeal(l, byId.get(l.mealId)));
   });
   return map;
 }

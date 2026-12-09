@@ -7,19 +7,32 @@ const imageService = require("./image");
 const planService = require("./plan");
 const mealService = require("./meal");
 const storage = require("../utils/storage");
-const { normalizeLog } = require("../utils/log");
+const { cookedAtForMeal, normalizeLog, sortLogs } = require("../utils/log");
+const { itemsForMeal } = require("../utils/meal");
 
 const COLLECTION = "cook_logs";
 const COOK_NAME_KEY = "cook_name";
 
 async function listLogs() {
   await store.ensureLoaded();
-  return store.listLogs();
+  const logs = store.listLogs();
+  const meals = new Map(store.listMeals().map((meal) => [meal._id, meal]));
+  let changed = false;
+  for (const log of logs) {
+    const cookedAt = cookedAtForMeal(log, meals.get(log.mealId));
+    if (cookedAt !== log.cookedAt) {
+      log.cookedAt = cookedAt;
+      changed = true;
+    }
+  }
+  return changed ? sortLogs(logs) : logs;
 }
 
 async function getLog(id) {
   await store.ensureLoaded();
-  return store.getLog(id);
+  const log = store.getLog(id);
+  if (log && log.mealId) log.cookedAt = cookedAtForMeal(log, store.getMeal(log.mealId));
+  return log;
 }
 
 // 这台手机上次填的掌勺人，打卡时自动填上
@@ -55,13 +68,31 @@ async function setCover(dishId, tempPath) {
 
 // 保存一条记录（新增或修改）。
 // options.useAsCover：照片也设成菜的成品照；options.removeFromPlan：从菜篮里拿掉这道菜
+// options.detachFromMeal：保存为单独打卡。仍关联整顿时，日期随整顿走。
 async function saveLog(input, options = {}) {
   await store.ensureLoaded();
   const old = input._id ? store.getLog(input._id) : null;
-  const log = normalizeLog(Object.assign({}, old, input, { updatedAt: Date.now() }));
+  if (input._id && !old) throw new Error("这条记录找不到了，可能已经被删掉了");
+  const mealId = old ? old.mealId : input.mealId;
+  const detached = !!(mealId && options.detachFromMeal);
+  const meal = mealId && store.getMeal(mealId);
+  const log = normalizeLog(Object.assign({}, old, input, {
+    mealId: detached ? "" : mealId,
+    updatedAt: Date.now(),
+  }));
   if (!log.dishId) throw new Error("先选一道菜");
   const dish = store.getDish(log.dishId);
+  if (!dish && (!old || old.dishId !== log.dishId)) throw new Error("这道菜已经删掉了，请重新选菜");
   if (dish) log.dishName = dish.name;
+  if (meal && !detached) {
+    log.cookedAt = cookedAtForMeal(old || log, meal);
+    if (old && old.dishId !== log.dishId) {
+      const duplicate = store.listLogs().some((l) => l.mealId === mealId && l.dishId === log.dishId);
+      if (duplicate) throw new Error("这道菜已经在这顿里。可以修改已有记录，或将当前记录移出这顿。");
+      const [previous] = itemsForMeal(meal, [old]);
+      log.mealQty = previous ? previous.qty : 1;
+    }
+  }
   const tempPhoto = log.photo && !imageService.isCloudFile(log.photo) ? log.photo : "";
   const uploaded = [];
   const col = db.collection(COLLECTION);
@@ -75,7 +106,11 @@ async function saveLog(input, options = {}) {
       log.photoThumb = "";
     }
     if (old) {
-      const res = await col.doc(log._id).update({ data: toDoc(log) });
+      const data = toDoc(log);
+      if (!detached) delete data.mealId;
+      if (log.cookedAt === old.cookedAt) delete data.cookedAt;
+      if (detached && old.mealQty) data.mealQty = db.command().remove();
+      const res = await col.doc(log._id).update({ data });
       if (res.stats && res.stats.updated === 0) throw cloud.notWritten();
     } else {
       const res = await col.add({ data: toDoc(log) });
@@ -90,6 +125,7 @@ async function saveLog(input, options = {}) {
     imageService.remove([old.photo, old.photoThumb].filter((f) => keep.indexOf(f) < 0));
   }
   store.putLog(log);
+  if (detached) await mealService.removeIfEmpty(mealId);
   if (log.cook) {
     try {
       storage.set(COOK_NAME_KEY, log.cook);
@@ -114,10 +150,10 @@ async function removeLog(id) {
     // 没删掉：家人已经删了
     await store.sync().catch(() => {});
     if (store.getLog(id)) throw cloud.notWritten();
-    return;
+  } else {
+    store.removeLog(id);
+    imageService.remove([old.photo, old.photoThumb]);
   }
-  store.removeLog(id);
-  imageService.remove([old.photo, old.photoThumb]);
   await mealService.removeIfEmpty(old.mealId); // 这一顿的菜都删光了，这一顿也删掉
 }
 

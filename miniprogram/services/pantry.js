@@ -1,6 +1,7 @@
 // 库存：家里常备的东西（调料、米面、干货……），这本小本本里的人共用，存在 plans 集合里这本的 pantry 那条。
 //   items  { key: { name, inStock, updatedAt } }    inStock：false 表示用完了，买菜清单里会提醒
 // 买菜清单会自动对比库存：家里有的不再提醒买。
+const cloud = require("./cloud");
 const { createSharedDoc } = require("./shared-doc");
 const { baseName, keyOf } = require("../utils/shopping");
 
@@ -48,21 +49,43 @@ function add(names) {
   });
   const keys = Object.keys(added);
   if (!keys.length) return 0;
-  doc.write(
-    (p) => {
-      keys.forEach((key) => {
-        p.items[key] = added[key];
-      });
-    },
+  addItems(added, doc.write);
+  return keys.length;
+}
+
+function addItems(items, write) {
+  const keys = Object.keys(items);
+  return write(
+    (p) => Object.assign(p.items, items),
     (_) => {
       const data = {};
       keys.forEach((key) => {
-        data[`items.${key}`] = _.set(added[key]);
+        data[`items.${key}`] = _.set(items[key]);
       });
       return data;
     }
   );
-  return keys.length;
+}
+
+// 备份里的两种库存状态都可以补进来。同名项保留目标本的状态。
+async function restore(items) {
+  const existing = doc.current().items;
+  const added = {};
+  items.forEach((item) => {
+    const name = baseName(item && item.name);
+    const key = keyOf(name);
+    if (!name || existing[key] || added[key]) return;
+    added[key] = { name, inStock: item.inStock !== false, updatedAt: Number(item.updatedAt) || Date.now() };
+  });
+  const count = Object.keys(added).length;
+  const skipped = items.length - count;
+  if (!count) return { written: 0, skipped, failed: 0, message: "" };
+  try {
+    await addItems(added, doc.writeConfirmed);
+    return { written: count, skipped, failed: 0, message: "" };
+  } catch (err) {
+    return { written: 0, skipped, failed: count, message: cloud.explain(err).message };
+  }
 }
 
 // 用完了 / 补上了
@@ -96,6 +119,7 @@ module.exports = {
   getItems,
   list,
   add,
+  restore,
   setInStock,
   remove,
 };

@@ -369,10 +369,27 @@
   color: var(--scallion);
 }
 
+.shop-tools {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 12rpx;
+}
+
 .shopping-hint {
-  margin-top: 6rpx;
-  font-size: 22rpx;
+  font-size: var(--fs-tiny);
   line-height: 1.6;
+  color: var(--text-3);
+}
+
+.shop-filter {
+  flex-shrink: 0;
+  margin-left: 12rpx;
+}
+
+.shop-empty {
+  padding-top: 16rpx;
+  font-size: var(--fs-small);
   color: var(--text-3);
 }
 
@@ -427,6 +444,12 @@
   background: var(--scallion);
 }
 
+.shop-row.part .check {
+  border-color: var(--apricot);
+  background: var(--apricot);
+  color: var(--wood);
+}
+
 /* 勾上的那一下：勾弹一下 */
 .check.pop {
   animation: check-pop 0.3s ease-out;
@@ -453,15 +476,32 @@
 }
 
 .shop-name {
+  min-width: 0;
   font-size: 28rpx;
+  word-break: break-all;
   transition: color 0.2s;
 }
 
 .shop-amount {
-  flex-shrink: 0;
+  max-width: 60%;
   margin-left: 16rpx;
   font-size: 26rpx;
+  text-align: right;
+  word-break: break-all;
   color: var(--text-2);
+}
+
+.shop-partial {
+  margin-top: 4rpx;
+  font-size: var(--fs-tiny);
+  line-height: 1.5;
+  color: var(--text-2);
+}
+
+.shop-left {
+  margin-left: 12rpx;
+  font-weight: 600;
+  color: var(--wood);
 }
 
 .shop-dishes {
@@ -485,7 +525,7 @@
   text-decoration: line-through;
 }
 
-/* 右边的小按钮：家里有 / 用完了 */
+/* 行尾的库存和本次采购操作 */
 .shop-act {
   flex-shrink: 0;
   margin-left: 16rpx;
@@ -515,8 +555,10 @@
   color: var(--text-2);
 }
 
-.stock-name {
+.stock-main {
   flex: 1;
+  min-width: 0;
+  word-break: break-all;
 }
 
 .stock-amount {

@@ -11,6 +11,7 @@
 </view>
 
 <view wx:else class="orders">
+  <view wx:if="{{focused}}" class="focus-nav" bindtap="onShowAllOrders" hover-class="tap-row" hover-stay-time="100">查看全部点菜单 ›</view>
   <!-- 正在进行的那一单 -->
   <view wx:if="{{current}}" class="current" bindtap="onOpenCurrent" hover-class="tap-card" hover-stay-time="100">
     <view class="current-head">
@@ -27,19 +28,19 @@
 
   <view wx:if="{{!count && !current}}" class="empty">
     <image class="empty-img" src="/images/empty/receipt.png" />
-    <view class="empty-title">还没有点菜单</view>
-    <view class="empty-desc">点好菜去下单，开饭以后就记在这里</view>
-    <view class="btn-primary" bindtap="onGoMenu" hover-class="tap" hover-stay-time="100">去点菜</view>
+    <view class="empty-title">{{focused ? '找不到这顿饭' : '还没有点菜单'}}</view>
+    <view class="empty-desc">{{focused ? '请在对应的小本本里查看。整顿记录也可能已被删除。' : '点好菜去下单，开饭以后就记在这里'}}</view>
+    <view wx:if="{{!focused}}" class="btn-primary" bindtap="onGoMenu" hover-class="tap" hover-stay-time="100">去点菜</view>
   </view>
 
   <!-- 开过饭的：新的在前，按月分组 -->
   <view wx:for="{{months}}" wx:key="title" wx:for-item="month" class="month">
-    <view class="month-title">{{month.title}} · {{month.cards.length}} 单</view>
+    <view wx:if="{{!focused}}" class="month-title">{{month.title}} · {{month.cards.length}} 单</view>
     <view wx:for="{{month.cards}}" wx:key="_id" wx:for-item="card" class="order">
       <template is="mealCard" data="{{...card}}" />
       <view class="order-day" data-date="{{card.date}}" bindtap="onOpenDay" hover-class="tap" hover-stay-time="100">在记录里看这一天 ›</view>
     </view>
   </view>
 
-  <view wx:if="{{count}}" class="list-end">撤掉的单不记，编号也不占{{unnumbered ? '；以前没下单就开饭的 ' + unnumbered + ' 顿在「记录」里' : ''}}</view>
+  <view wx:if="{{!focused && unnumbered}}" class="list-end">还有 {{unnumbered}} 顿无编号的开饭记录，可以从「记录」里的菜打开</view>
 </view>

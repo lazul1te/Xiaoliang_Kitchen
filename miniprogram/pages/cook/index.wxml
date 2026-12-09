@@ -18,7 +18,7 @@
       <text class="step-label">{{tab === 'prep' ? '先备菜' : stepLabel}}</text>
       <view class="top-btns">
         <view wx:if="{{tab !== 'prep'}}" class="pill ing-btn" bindtap="onToggleIngredients" hover-class="tap" hover-stay-time="100"><image class="ic sm" src="/images/icons/list-wood.png" />看原料</view>
-        <view class="pill serve-btn" bindtap="onServe" hover-class="tap" hover-stay-time="100">开饭</view>
+        <view class="pill serve-btn" bindtap="onServe" hover-class="tap" hover-stay-time="100">{{solo ? '记一笔' : '开饭'}}</view>
       </view>
     </view>
     <view wx:if="{{tab !== 'prep'}}" class="bar"><view class="bar-fill" style="width: {{progress}}%"></view></view>
@@ -95,7 +95,7 @@
             <view class="finish-desc">{{nextText}}</view>
             <view wx:if="{{!dishDone}}" class="btn-primary finish-btn" bindtap="onDishDone" hover-class="tap" hover-stay-time="100">这道做好了</view>
             <view wx:else class="btn-outline finish-btn" bindtap="onDishUndo" hover-class="tap" hover-stay-time="100">还没好，接着做</view>
-            <view class="finish-skip" bindtap="onServe" hover-class="tap" hover-stay-time="100">直接开饭</view>
+            <view class="finish-skip" bindtap="onServe" hover-class="tap" hover-stay-time="100">{{solo ? '记一笔' : '直接开饭'}}</view>
           </view>
         </swiper-item>
       </swiper>
@@ -109,7 +109,7 @@
       <view class="nav-btn {{current === 0 ? 'disabled' : ''}}" bindtap="onPrev" hover-class="tap" hover-stay-time="100">上一步</view>
       <view wx:if="{{current !== total}}" class="nav-btn main" bindtap="onNext" hover-class="tap" hover-stay-time="100">{{current === total - 1 ? '做完了' : '下一步'}}</view>
       <view wx:elif="{{!dishDone}}" class="nav-btn main" bindtap="onDishDone" hover-class="tap" hover-stay-time="100">这道做好了</view>
-      <view wx:else class="nav-btn main" bindtap="onServe" hover-class="tap" hover-stay-time="100">开饭</view>
+      <view wx:else class="nav-btn main" bindtap="onServe" hover-class="tap" hover-stay-time="100">{{solo ? '记一笔' : '开饭'}}</view>
     </block>
   </view>
 

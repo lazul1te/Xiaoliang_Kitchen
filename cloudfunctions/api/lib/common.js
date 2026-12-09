@@ -4,7 +4,7 @@ const crypto = require("crypto");
 const cloud = require("wx-server-sdk");
 
 cloud.init({ env: cloud.DYNAMIC_CURRENT_ENV });
-const db = cloud.database();
+const db = cloud.database({ throwOnNotFound: false });
 const _ = db.command;
 
 // 每本小本本里的数据，每条记录都带 bookId
@@ -137,16 +137,17 @@ async function memberBook(ctx, bookId) {
     e.bookId = bookId; // 是哪本（复制菜时可能是要复制过去的那本）
     throw e;
   }
+  if (book.deleting) throw fail("BOOK_DELETING", "这本正在删除，请在小本本设置里查看进度");
   return book;
 }
 
 // 你是成员的那几本：{ bookId: true }
 async function myBookIds(ctx) {
   if (!ctx.myBookIds) {
-    ctx.myBookIds = fetchAll("books", { [`members.${ctx.openid}`]: _.exists(true) }, { _id: true }).then((list) => {
+    ctx.myBookIds = fetchAll("books", { [`members.${ctx.openid}`]: _.exists(true) }, { _id: true, deleting: true }).then((list) => {
       const ids = {};
       list.forEach((b) => {
-        ids[b._id] = true;
+        if (!b.deleting) ids[b._id] = true;
       });
       return ids;
     });

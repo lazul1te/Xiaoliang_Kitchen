@@ -3,6 +3,8 @@
 // 「开始学」会把它写成正式菜谱（照片直接沿用），然后从清单里拿掉。
 const { createSharedDoc } = require("./shared-doc");
 const imageService = require("./image");
+const cloud = require("./cloud");
+const book = require("./book");
 const { newId } = require("../utils/id");
 
 const text = (v) => (v === undefined || v === null ? "" : String(v)).trim();
@@ -41,7 +43,7 @@ function get(key) {
 }
 
 // 保存（新增或修改）。新选的照片还在手机上，先传到云存储
-async function save(input) {
+async function save(input, { bookId } = {}) {
   const old = input.key ? get(input.key) : null;
   const key = old ? old.key : `w${newId()}`;
   const wish = {
@@ -49,20 +51,31 @@ async function save(input) {
     photo: text(input.photo),
     photoThumb: old && input.photo === old.photo ? old.photoThumb : "",
     note: text(input.note),
-    createdAt: old ? old.createdAt : Date.now(),
+    createdAt: old ? old.createdAt : (bookId && Number(input.createdAt)) || Date.now(),
   };
   if (!wish.name) throw new Error("写个菜名");
-  if (wish.photo && !imageService.isCloudFile(wish.photo)) {
-    const files = await imageService.uploadCover(wish.photo, "wishes");
-    wish.photo = files.cover;
-    wish.photoThumb = files.thumb;
+  let files;
+  try {
+    if (wish.photo && !imageService.isCloudFile(wish.photo)) {
+      files = await imageService.uploadCover(wish.photo, "wishes");
+      wish.photo = files.cover;
+      wish.photoThumb = files.thumb;
+    }
+    if (bookId && book.currentId() !== bookId) throw new Error("正在用的小本本变了");
+    const write = bookId ? doc.writeConfirmed : doc.write;
+    await write(
+      (p) => {
+        p.items[key] = wish;
+      },
+      (_) => ({ [`items.${key}`]: _.set(wish) })
+    );
+  } catch (err) {
+    const error = cloud.explain(err);
+    if (bookId && files && error.code !== "NETWORK" && error.code !== "TIMEOUT") {
+      await imageService.remove([files.cover, files.thumb]);
+    }
+    throw err;
   }
-  await doc.write(
-    (p) => {
-      p.items[key] = wish;
-    },
-    (_) => ({ [`items.${key}`]: _.set(wish) })
-  );
   if (old && old.photo && old.photo !== wish.photo) imageService.remove([old.photo, old.photoThumb]);
   return Object.assign({ key }, wish);
 }

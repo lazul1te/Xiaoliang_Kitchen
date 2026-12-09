@@ -1,13 +1,14 @@
 // 菜篮（点了哪些菜、各几份；在菜单页底部看、加减）、点菜单和买菜清单的勾选：这本小本本里的人共用，存在 plans 集合里这本的 current 那条。
 //   items     { 菜品id: 份数 }
-//   checked   { 清单项key: true }            买菜清单里已经买到的
+//   checked   { 清单项key: 已买用量或 true }  true 也用来识别旧版和自加项
 //   extras    { key: { name, createdAt } }   自己加的要买的东西（比如：牛奶）
 //   order     下了单的点菜单（没下单时没有这个字段），格式见 utils/order.js 的 normalizeOrder
 // 加一份用 inc、去掉用 remove，几个人同时点不同的菜不会互相覆盖。
 // 点菜单的编号按「开过饭的」数：下一单 = 这本里开过饭的最大编号 + 1，撤单不占号（见 placeOrder）。
-// 先下单再开始做：没下单不能「一起做」、不能开饭
+// 下单、改点菜单和开饭等云端确认。普通加菜和勾清单先在本地更新。
 const { createSharedDoc } = require("./shared-doc");
-const store = require("./store");
+const api = require("./api");
+const book = require("./book");
 const { newId } = require("../utils/id");
 const { normalizeOrder } = require("../utils/order");
 
@@ -16,7 +17,7 @@ const ORDER_TAB_INDEX = 1; // 「点菜单」是第 2 个 Tab：下了单，角�
 const clone = (data) => JSON.parse(JSON.stringify(data));
 
 function normalize(doc) {
-  const p = { items: {}, checked: {}, extras: {}, order: null };
+  const p = { items: {}, checked: {}, extras: {}, shoppingOverrides: {}, order: null };
   const items = (doc && doc.items) || {};
   Object.keys(items).forEach((id) => {
     const n = parseInt(items[id], 10);
@@ -24,7 +25,11 @@ function normalize(doc) {
   });
   const checked = (doc && doc.checked) || {};
   Object.keys(checked).forEach((key) => {
-    if (checked[key]) p.checked[key] = true;
+    if (checked[key]) p.checked[key] = checked[key];
+  });
+  const overrides = (doc && doc.shoppingOverrides) || {};
+  Object.keys(overrides).forEach((key) => {
+    if (overrides[key]) p.shoppingOverrides[key] = true;
   });
   const extras = (doc && doc.extras) || {};
   Object.keys(extras).forEach((key) => {
@@ -74,13 +79,13 @@ function emptiesBasket(ids) {
 function remove(id) {
   const left = (doc.current().items[id] || 0) - 1;
   const dropOrder = left <= 0 && emptiesBasket([id]);
-  doc.write(
+  doc.change(
     (p) => {
       if (left > 0) p.items[id] = left;
       else delete p.items[id];
       if (dropOrder) p.order = null;
     },
-    (_) => Object.assign({ [`items.${id}`]: left > 0 ? _.inc(-1) : _.remove() }, dropOrder ? { order: _.remove() } : {})
+    (bookId) => api.call("editBasket", { bookId, operation: "removeOne", ids: [id] })
   );
   return getBasket();
 }
@@ -113,37 +118,21 @@ function drop(id) {
 
 // 一次拿掉好几道（开饭以后做了的菜）
 function dropMany(ids) {
-  const list = ids.filter((id) => id in doc.current().items);
-  if (!list.length) return getBasket();
-  const dropOrder = emptiesBasket(list);
-  doc.write(
+  if (!ids.length) return getBasket();
+  const dropOrder = emptiesBasket(ids);
+  doc.change(
     (p) => {
-      list.forEach((id) => delete p.items[id]);
+      ids.forEach((id) => delete p.items[id]);
       if (dropOrder) p.order = null;
     },
-    (_) => {
-      const data = {};
-      list.forEach((id) => {
-        data[`items.${id}`] = _.remove();
-      });
-      if (dropOrder) data.order = _.remove();
-      return data;
-    }
+    (bookId) => api.call("editBasket", { bookId, operation: "drop", ids })
   );
   return getBasket();
 }
 
 // 清空菜篮、点菜单和买菜清单（这本里大家的都清空）
-function clear() {
-  doc.write(
-    (p) => {
-      p.items = {};
-      p.checked = {};
-      p.extras = {};
-      p.order = null;
-    },
-    (_) => ({ items: _.set({}), checked: _.set({}), extras: _.set({}), order: _.remove() })
-  );
+async function clear(plan = getPlan(), bookId = book.currentId()) {
+  await changePlan("editBasket", { operation: "clear", expectedItems: plan.items, orderId: plan.order ? plan.order.id : "" }, bookId);
   return getBasket();
 }
 
@@ -154,100 +143,52 @@ function getOrder() {
   return clone(doc.current().order);
 }
 
-const ORDER_FIELDS = ["date", "meal", "flavors", "note", "orderedBy", "cook"];
-
-function pick(info) {
-  const out = {};
-  ORDER_FIELDS.forEach((k) => {
-    if (info && info[k] !== undefined) out[k] = info[k];
-  });
-  return out;
+async function changePlan(action, params, bookId) {
+  await book.ready();
+  const target = bookId || book.currentId();
+  await doc.flushWrites();
+  const version = doc.getVersion();
+  const result = await api.call(action, Object.assign({ bookId: target }, params));
+  if (result.plan && !doc.accept(result.plan, target, version) && target === book.currentId()) doc.sync().catch(() => {});
+  return result;
 }
 
-// 下一单的编号：这本里开过饭的最大编号 + 1。撤掉的单不算，只有开饭记下来了才用掉一个号
-function nextOrderNo() {
-  return store.listMeals().reduce((max, m) => Math.max(max, m.no), 0) + 1;
+let freshOrderId = "";
+
+async function placeOrder(info, expectedItems = getBasket(), bookId = book.currentId()) {
+  const result = await changePlan("placeOrder", { info, expectedItems }, bookId);
+  const order = normalizeOrder(result.plan.order);
+  if (order && result.created) freshOrderId = order.id;
+  return order;
 }
 
-let freshOrderNo = 0; // 刚在这台手机上下的单的编号（takeFreshOrder）
-
-// 下单：info 是 { date, meal, flavors, note, orderedBy, cook }。先同步一下菜篮和开过饭的记录，编号接着往下数
-async function placeOrder(info) {
-  await Promise.all([doc.sync().catch(() => {}), store.ensureLoaded().then(() => store.sync()).catch(() => {})]); // 没网就按手机上的数
-  const p = doc.current();
-  if (!getCount(p.items)) throw new Error("菜篮是空的，先去点几道菜");
-  if (p.order) return clone(p.order); // 家人刚下好了单
-  const order = normalizeOrder(Object.assign(pick(info), { no: nextOrderNo(), items: p.items, orderedAt: Date.now() }));
-  doc.write(
-    (v) => {
-      v.order = order;
-    },
-    (_) => ({ order: _.set(order) })
-  );
-  freshOrderNo = order.no;
-  return clone(order);
-}
-
-// 刚在这台手机上下的单，「点菜单」页第一次显示它的时候盖章（动画）。问一次就没了
-function takeFreshOrder(no) {
-  const fresh = !!freshOrderNo && freshOrderNo === no;
-  if (fresh) freshOrderNo = 0;
+function takeFreshOrder(id) {
+  const fresh = !!freshOrderId && freshOrderId === id;
+  if (fresh) freshOrderId = "";
   return fresh;
 }
 
-// 改一改：改哪天、哪一顿、口味、备注、谁点的、谁掌勺。编号和下单时点的菜不变
-function updateOrder(info) {
-  const old = doc.current().order;
-  if (!old) throw new Error("这张点菜单已经撤掉了");
-  const order = normalizeOrder(Object.assign({}, old, pick(info)));
-  doc.write(
-    (v) => {
-      v.order = order;
-    },
-    (_) => ({ order: _.set(order) })
-  );
-  return clone(order);
+async function updateOrder(info, order = getOrder(), bookId = book.currentId()) {
+  if (!order) throw new Error("这张点菜单已经撤掉了");
+  const result = await changePlan("changeOrder", { info, orderId: order.id, revision: order.revision }, bookId);
+  return normalizeOrder(result.plan.order);
 }
 
-// 开饭了：做了的菜从菜篮拿掉，点菜单收起来；没做的留在菜篮里下次做。
-// 菜篮空了，买菜清单的勾选也清掉，自己加的东西只留下还没买的
-function finishMeal(madeIds) {
-  const p = doc.current();
-  const made = madeIds.filter((id) => id in p.items);
-  const empty = Object.keys(p.items).every((id) => made.indexOf(id) >= 0);
-  const extras = {};
-  Object.keys(p.extras).forEach((key) => {
-    if (!p.checked[key]) extras[key] = p.extras[key];
-  });
-  doc.write(
-    (v) => {
-      made.forEach((id) => delete v.items[id]);
-      v.order = null;
-      if (empty) {
-        v.checked = {};
-        v.extras = extras;
-      }
-    },
-    (_) => {
-      const data = { order: _.remove() };
-      made.forEach((id) => {
-        data[`items.${id}`] = _.remove();
-      });
-      if (empty) Object.assign(data, { checked: _.set({}), extras: _.set(extras) });
-      return data;
-    }
-  );
+function finishOrder(order, input, expectedItems, acceptChanges, bookId) {
+  return changePlan("finishOrder", { orderId: order.id, revision: order.revision, input, expectedItems, acceptChanges }, bookId);
 }
 
-// 撤单：回到下单前的样子，点的菜还在菜篮里
-function cancelOrder() {
-  if (!doc.current().order) return;
-  doc.write(
-    (p) => {
-      p.order = null;
-    },
-    (_) => ({ order: _.remove() })
-  );
+async function cancelOrder(order = getOrder(), bookId = book.currentId()) {
+  if (!order) return;
+  await changePlan("cancelOrder", { orderId: order.id, revision: order.revision }, bookId);
+}
+
+function orderStatus(bookId, orderId) {
+  return api.call("orderStatus", { bookId, orderId });
+}
+
+function restorePlan(backup, bookId) {
+  return changePlan("restorePlan", { backup }, bookId);
 }
 
 // ---------- 买菜清单 ----------
@@ -257,14 +198,35 @@ function getPlan() {
 }
 
 // 买到了 / 没买到
-function toggleChecked(key) {
-  const on = !doc.current().checked[key];
+function toggleChecked(key, value = doc.current().checked[key] ? null : true) {
   doc.write(
     (p) => {
-      if (on) p.checked[key] = true;
+      if (value) p.checked[key] = value;
       else delete p.checked[key];
     },
-    (_) => ({ [`checked.${key}`]: on ? true : _.remove() })
+    (_) => ({ [`checked.${key}`]: value ? _.set(value) : _.remove() })
+  );
+}
+
+function rememberCheckedAmounts(rows) {
+  const checked = doc.current().checked;
+  const values = rows.filter((row) => checked[row.key] === true && row.checkValue && row.checkValue !== true);
+  if (!values.length) return;
+  const amounts = Object.fromEntries(values.map((row) => [row.key, row.checkValue]));
+  doc.change(
+    (p) => values.forEach((row) => { p.checked[row.key] = row.checkValue; }),
+    (bookId) => api.call("rememberShoppingAmounts", { bookId, amounts })
+  );
+}
+
+function toggleShoppingOverride(key) {
+  const on = !doc.current().shoppingOverrides[key];
+  doc.write(
+    (p) => {
+      if (on) p.shoppingOverrides[key] = true;
+      else delete p.shoppingOverrides[key];
+    },
+    (_) => ({ [`shoppingOverrides.${key}`]: on ? true : _.remove() })
   );
 }
 
@@ -318,14 +280,18 @@ module.exports = {
   remove,
   drop,
   dropMany,
-  finishMeal,
+  finishOrder,
   clear,
   getOrder,
   placeOrder,
   updateOrder,
   cancelOrder,
+  orderStatus,
+  restorePlan,
   getPlan,
   toggleChecked,
+  rememberCheckedAmounts,
+  toggleShoppingOverride,
   addExtra,
   removeExtra,
   updateBadge: () => updateBadge(),

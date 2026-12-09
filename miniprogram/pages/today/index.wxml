@@ -12,21 +12,26 @@
   </view>
 </template>
 
-<!-- 买菜清单的一行：点一下就是买到了 / 没买到。action：have 右边显示「家里有」，remove 显示删除 -->
+<!-- 点食材行勾到当前总量，再点取消勾选 -->
 <template name="shopRow">
-  <view class="shop-row {{checked ? 'done' : ''}}" data-key="{{key}}" bindtap="onToggleItem" hover-class="tap-row" hover-stay-time="100">
-    <view class="check {{pop ? 'pop' : ''}}">{{checked ? '✓' : ''}}</view>
+  <view class="shop-row {{checked ? 'done' : boughtText ? 'part' : ''}}" data-key="{{key}}" bindtap="onToggleItem" hover-class="tap-row" hover-stay-time="100">
+    <view class="check {{pop ? 'pop' : ''}}">{{checked ? '✓' : boughtText ? '−' : ''}}</view>
     <view class="shop-main">
       <view class="shop-line">
         <text class="shop-name">{{name}}</text>
         <text wx:if="{{amountText}}" class="shop-amount">{{amountText}}</text>
       </view>
+      <view wx:if="{{!checked && boughtText}}" class="shop-partial">
+        <text>已买 {{boughtText}}</text>
+        <text class="shop-left">还差 {{remainingText}}</text>
+      </view>
       <view wx:if="{{dishesText || outOfStock}}" class="shop-dishes">
         <text wx:if="{{outOfStock}}" class="shop-flag">家里用完了</text>{{dishesText}}
       </view>
     </view>
-    <view wx:if="{{action === 'have'}}" class="pill shop-act" data-name="{{name}}" catchtap="onHaveIt" hover-class="tap" hover-stay-time="100" hover-stop-propagation>家里有</view>
-    <view wx:if="{{action === 'remove'}}" class="shop-remove" data-key="{{key}}" catchtap="onRemoveExtra" hover-class="tap" hover-stay-time="100" hover-stop-propagation>×</view>
+    <view wx:if="{{buyAnyway}}" class="pill shop-act" data-key="{{key}}" catchtap="onBuyAnyway" hover-class="tap" hover-stay-time="100" hover-stop-propagation>这次不买</view>
+    <view wx:elif="{{action === 'have'}}" class="pill shop-act" data-name="{{name}}" catchtap="onHaveIt" hover-class="tap" hover-stay-time="100" hover-stop-propagation>家里有</view>
+    <view wx:elif="{{action === 'remove'}}" class="shop-remove" data-key="{{key}}" catchtap="onRemoveExtra" hover-class="tap" hover-stay-time="100" hover-stop-propagation>×</view>
   </view>
 </template>
 
@@ -111,42 +116,56 @@
       <view class="shop-copy hit" bindtap="onCopyList" hover-class="tap" hover-stay-time="100"><image class="ic sm" src="/images/icons/copy-gray.png" />复制</view>
     </view>
     <block wx:if="{{stage === 'ordered' || showShopping || !items.length}}">
-      <view class="shopping-hint">按菜谱用量 × 份数算好了，家里有的不用买。买到一样点一下{{shared ? '，家人也能看到' : ''}}；点「复制」可以发到微信里</view>
+      <view class="shop-tools">
+        <view class="shopping-hint">买齐一样点一下{{shared ? '，家人也能看到' : ''}}</view>
+        <view class="pill shop-filter {{onlyUnbought ? 'pri' : ''}}" aria-role="checkbox" aria-checked="{{onlyUnbought}}" bindtap="onToggleUnbought" hover-class="tap" hover-stay-time="100">只看没买的</view>
+      </view>
 
-      <view wx:if="{{shopping.buy.length}}" class="shop-group">
+      <view wx:if="{{onlyUnbought && shopping.done === shopping.total}}" class="shop-empty">没有待买的东西</view>
+
+      <view wx:if="{{onlyUnbought ? shopping.hasUnbought.buy : shopping.buy.length}}" class="shop-group">
         <view class="shop-label">要买的</view>
         <block wx:for="{{shopping.buy}}" wx:key="key">
-          <template is="shopRow" data="{{...item, action: 'have'}}" />
+          <block wx:if="{{!onlyUnbought || !item.checked}}">
+            <template is="shopRow" data="{{...item, action: 'have'}}" />
+          </block>
         </block>
       </view>
 
-      <view wx:if="{{shopping.unknown.length}}" class="shop-group">
+      <view wx:if="{{onlyUnbought ? shopping.hasUnbought.unknown : shopping.unknown.length}}" class="shop-group">
         <view class="shop-label-row">
           <text class="shop-label">调料：家里有的点「家里有」，以后就不提醒了</text>
           <text class="shop-all" bindtap="onHaveAll">都有</text>
         </view>
         <block wx:for="{{shopping.unknown}}" wx:key="key">
-          <template is="shopRow" data="{{...item, action: 'have'}}" />
+          <block wx:if="{{!onlyUnbought || !item.checked}}">
+            <template is="shopRow" data="{{...item, action: 'have'}}" />
+          </block>
         </block>
       </view>
 
       <view class="shop-group">
         <view class="shop-label">自己加的</view>
         <block wx:for="{{shopping.extras}}" wx:key="key">
-          <template is="shopRow" data="{{...item, action: 'remove'}}" />
+          <block wx:if="{{!onlyUnbought || !item.checked}}">
+            <template is="shopRow" data="{{...item, action: 'remove'}}" />
+          </block>
         </block>
         <view class="shop-add" bindtap="onAddExtra" hover-class="tap" hover-stay-time="100">＋ 加一样（比如：牛奶、纸巾）</view>
       </view>
 
-      <view wx:if="{{shopping.stocked.length}}" class="shop-group">
+      <view wx:if="{{shopping.stocked.length && !onlyUnbought}}" class="shop-group">
         <view class="shop-label-row" bindtap="onToggleStocked" hover-class="tap-row" hover-stay-time="100">
-          <text class="shop-label">家里有的 {{shopping.stocked.length}} 样，不用买</text>
+          <text class="shop-label">家里有的 {{shopping.stocked.length}} 样</text>
           <text class="shop-all">{{showStocked ? '收起' : '展开'}}</text>
         </view>
         <block wx:if="{{showStocked}}">
           <view wx:for="{{shopping.stocked}}" wx:key="key" class="stock-row">
-            <text class="stock-name">{{item.name}}</text>
-            <text class="stock-amount">{{item.amountText}}</text>
+            <view class="stock-main">
+              <view>{{item.name}}</view>
+              <view wx:if="{{item.amountText}}" class="stock-amount">{{item.amountText}}</view>
+            </view>
+            <view class="pill shop-act" data-key="{{item.key}}" bindtap="onBuyAnyway" hover-class="tap" hover-stay-time="100">这次也要买</view>
             <view class="pill shop-act" data-key="{{item.key}}" bindtap="onRanOut" hover-class="tap" hover-stay-time="100">用完了</view>
           </view>
         </block>

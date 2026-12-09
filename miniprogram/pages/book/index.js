@@ -1,9 +1,10 @@
 // 小本本设置：改名字、我在这本里叫什么；家庭本本还有家庭码（复制、邀请家人，本主能换一个）、
-// 加入申请（本主同意了才算加入）、成员（本主能移出别人）、退出这本（不用谁同意；最后一个人退出，这本就删掉了）。
+// 加入申请（本主同意了才算加入）、成员、退出这本。最后一位成员可以备份或确认删除本本。
 // 从「我的」进来是正在用的那本；?id= 指定哪本，?created=1 是刚建好
 const bookService = require("../../services/book");
 const invite = require("../../utils/invite");
 const ui = require("../../utils/ui");
+const { closeSheet } = require("../../utils/sheet");
 
 const pad = (n) => (n < 10 ? `0${n}` : String(n));
 
@@ -21,6 +22,8 @@ Page({
     codeChars: [], // 家庭码一个字一格 [{ i, ch }]
     requests: [], // 等本主同意的申请（只有本主看得到）
     members: [],
+    deleteTarget: null,
+    deleteClosing: false,
   },
 
   onLoad(options) {
@@ -40,7 +43,7 @@ Page({
   render() {
     const book = bookService.get(this.bookId);
     if (!book) {
-      this.setData({ book: null, gone: true });
+      this.setData({ book: null, gone: true, deleteTarget: null });
       return;
     }
     this.setData(
@@ -53,29 +56,29 @@ Page({
         members: book.members,
       },
       () => {
-        if (book.family) invite.prepare(this, book);
+        if (book.family && !book.deleting) invite.prepare(this, book);
       }
     );
   },
 
   // 改动都走这里：转圈、出错弹窗、做完重新显示
-  async run(title, task, done) {
-    if (this.busy) return false;
+  async run(title, task, done, onError) {
+    if (this.busy) return null;
     this.busy = true;
     wx.showLoading({ title, mask: true });
-    let ok = true;
+    let result = null;
     try {
-      await task();
+      result = await task();
       wx.hideLoading();
       if (done) ui.toast(done);
     } catch (err) {
-      ok = false;
       wx.hideLoading();
-      ui.alert("没弄好", ui.errorText(err));
+      if (onError) onError(err);
+      else ui.alert("没弄好", ui.errorText(err));
     }
     this.busy = false;
     this.render();
-    return ok;
+    return result;
   },
 
   // ---------- 名字 ----------
@@ -123,7 +126,7 @@ Page({
   // 「邀请家人」按钮、右上角「...」转发：发邀请卡片，对方点开就是加入页面
   onShareAppMessage() {
     const book = this.data.book;
-    if (!book || !book.family) return { title: "拿手菜小本本", path: "/pages/menu/index" };
+    if (!book || !book.family || book.deleting) return { title: "拿手菜小本本", path: "/pages/menu/index" };
     return invite.share(this, book);
   },
 
@@ -150,29 +153,74 @@ Page({
     if (ok) await this.run("正在移出", () => bookService.removeMember(this.bookId, e.currentTarget.dataset.id), "移出了");
   },
 
-  // 退出不用谁同意。最后一个人退出，这本连同里面的东西一起删掉（先提醒导出备份）
+  // 退出只移除自己的成员身份。最后一位成员另行确认是否删除。
   async onLeave() {
     const book = this.data.book;
-    const last = book.members.length <= 1;
-    const ok = await ui.confirm(
-      last
-        ? {
-            title: "删掉这本？",
-            content: `你是「${book.name}」里最后一个人，退出以后这本连同里面的菜谱、记录、照片都会删掉，找不回来。想留一份的话，先切到这本，在「我的 → 备份与导入」里导出。`,
-            confirmText: "删掉",
-            cancelText: "先不了",
-            danger: true,
-          }
-        : {
-            title: `退出「${book.name}」？`,
-            content: `退出以后就看不到这本了，你记的东西会留在这本里。想回来要重新申请。${book.owner ? "你是本主，退出以后最早加入的人接着当本主。" : ""}`,
-            confirmText: "退出",
-            danger: true,
-          }
+    if (!book || !book.family || this.busy || this.confirmingLeave || this.data.deleteTarget) return;
+    if (book.members.length === 1) {
+      this.showDelete(book);
+      return;
+    }
+    this.confirmingLeave = true;
+    try {
+      const ok = await ui.confirm({
+        title: `退出「${book.name}」？`,
+        content: `退出以后就看不到这本了，你记的东西会留在这本里。想回来要重新申请。${book.owner ? "你是本主，退出以后最早加入的人接着当本主。" : ""}`,
+        confirmText: "退出",
+        danger: true,
+      });
+      if (ok) await this.submitExit(book, "leave");
+    } finally {
+      this.confirmingLeave = false;
+    }
+  },
+
+  showDelete(book) {
+    const { _id, name, revision, deleting } = book;
+    this.setData({ deleteTarget: { _id, name, revision: revision || "", deleting: !!deleting } });
+  },
+
+  onCloseDelete() {
+    if (!this.data.deleteTarget) return;
+    closeSheet(this, "deleteClosing", () => this.setData({ deleteTarget: null }));
+  },
+
+  noop() {},
+
+  onBackupBeforeDelete() {
+    const target = this.data.deleteTarget;
+    if (!target || target.deleting || this.busy || this.data.deleteClosing) return;
+    this.setData({ deleteTarget: null });
+    const book = bookService.get(target._id);
+    if (!book || book.deleting) {
+      ui.alert("现在备份不了", "请回到小本本设置，查看这本的最新状态");
+      return;
+    }
+    bookService.switchTo(target._id);
+    wx.navigateTo({
+      url: `/pages/export/index?bookId=${encodeURIComponent(target._id)}`,
+      fail: (err) => ui.apiFail("打开备份", err),
+    });
+  },
+
+  async onConfirmDelete() {
+    const target = this.data.deleteTarget;
+    if (!target || this.busy || this.data.deleteClosing) return;
+    this.setData({ deleteTarget: null });
+    await this.submitExit(target, "delete");
+  },
+
+  async submitExit(book, intent) {
+    const result = await this.run(
+      intent === "delete" ? "正在删除" : "正在退出",
+      () => bookService.leave(book._id, intent, book.revision),
+      "",
+      (err) => {
+        const latest = bookService.get(book._id);
+        if (err.code === "DELETE_REQUIRED" && latest && latest.members.length === 1) this.showDelete(latest);
+        else ui.alert("没弄好", ui.errorText(err));
+      }
     );
-    if (!ok) return;
-    const left = await this.run(last ? "正在删除" : "正在退出", () => bookService.leave(book._id));
-    if (!left) return;
-    wx.switchTab({ url: "/pages/menu/index", success: () => ui.toast(last ? "这本删掉了" : "退出了") });
+    if (result) wx.switchTab({ url: "/pages/menu/index", success: () => ui.toast(result.deleted ? "这本删掉了" : "退出了") });
   },
 });

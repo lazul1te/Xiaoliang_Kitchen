@@ -26,6 +26,7 @@ const {
 } = require("./common");
 
 const LOAD_BUDGET = 512 * 1024; // 一次最多回这么多字节，数据多了分几次给
+const LOAD_WINDOW = 100; // 资格和游标都在云端核对，每个集合只取接下来这一段
 const COPY_BATCH = 3; // 复制菜一次复制几道（带照片，3 秒内做得完）
 const ID = /^[\w-]{1,64}$/;
 
@@ -64,28 +65,50 @@ async function tagLegacy(lists) {
   );
 }
 
-// 打开一本：分类、菜、做菜记录、每一顿全部给小程序。太多了分几次给（cursor：从哪接着给）
+async function loadWindow(name, scope, skip) {
+  try {
+    const res = await db.collection(name).where(scope)
+      .orderBy("createdAt", "asc").orderBy("_id", "asc").skip(skip).limit(LOAD_WINDOW).get();
+    return res.data;
+  } catch (err) {
+    if (isCollectionMissing(err)) return [];
+    throw err;
+  }
+}
+
+// 打开一本：cursor 指向下次要读的集合和偏移，续页时跳过已经取完的集合。
 async function load(ctx, { bookId, cursor }) {
   const book = await memberBook(ctx, bookId);
-  const lists = await Promise.all(DATA.map((name) => fetchAll(name, scopeOf(book))));
+  const from = cursor || { c: 0, skip: 0 };
+  if (!Number.isInteger(from.c) || from.c < 0 || from.c >= DATA.length || !Number.isSafeInteger(from.skip) || from.skip < 0) {
+    throw fail("BAD_INPUT", "加载位置有误，请重新打开小本本");
+  }
+  const scope = scopeOf(book);
+  const lists = await Promise.all(DATA.map((name, index) =>
+    index < from.c ? [] : loadWindow(name, scope, index === from.c ? from.skip : 0)
+  ));
   if (book.legacy) await tagLegacy(lists);
   const out = { cursor: null };
   DATA.forEach((name) => {
     out[name] = [];
   });
-  const from = cursor && typeof cursor.c === "number" ? cursor : { c: 0, skip: 0 };
   let budget = LOAD_BUDGET;
   for (let c = from.c; c < DATA.length; c++) {
-    const docs = lists[c] || [];
-    for (let i = c === from.c ? from.skip : 0; i < docs.length; i++) {
+    const docs = lists[c];
+    const skip = c === from.c ? from.skip : 0;
+    for (let i = 0; i < docs.length; i++) {
       const doc = present(docs[i]);
       const size = Buffer.byteLength(JSON.stringify(doc));
       if (size > budget && budget < LOAD_BUDGET) {
-        out.cursor = { c, skip: i };
+        out.cursor = { c, skip: skip + i };
         return out;
       }
       budget -= size;
       out[DATA[c]].push(doc);
+    }
+    if (docs.length === LOAD_WINDOW) {
+      out.cursor = { c, skip: skip + docs.length };
+      return out;
     }
   }
   return out;
@@ -254,10 +277,12 @@ async function removeBook(book) {
   const files = [];
   lists.forEach((docs, i) => docs.forEach((d) => files.push(...filesOf(DATA[i], d))));
   Object.keys((wishes && wishes.items) || {}).forEach((k) => files.push(wishes.items[k].photo, wishes.items[k].photoThumb));
-  await photos.removeAll(files.filter(Boolean));
+  await photos.removeAll(files.filter((id) => photos.bookOf(id) === book._id));
   await Promise.all(
     DATA.map((name, i) => (lists[i].length ? db.collection(name).where(where).remove() : null)).concat(
-      PLAN_KINDS.map((kind) => db.collection("plans").doc(planId(book, kind)).remove().catch(() => {}))
+      PLAN_KINDS.map((kind) => db.collection("plans").doc(planId(book, kind)).remove().catch((err) => {
+        if (!isCollectionMissing(err)) throw err;
+      }))
     )
   );
   await db.collection("books").doc(book._id).remove();

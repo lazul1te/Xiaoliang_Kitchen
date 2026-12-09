@@ -2,6 +2,13 @@
   padding: 20rpx 0 calc(40rpx + env(safe-area-inset-bottom));
 }
 
+.focus-nav {
+  margin: 0 24rpx 16rpx;
+  padding: 12rpx 4rpx;
+  color: var(--wood);
+  font-size: var(--fs-small);
+}
+
 /* 正在进行的那一单 */
 .current {
   margin: 0 24rpx 24rpx;

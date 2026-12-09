@@ -57,7 +57,10 @@
 
   <!-- 做法 -->
   <view class="card">
-    <view class="card-title">做法{{dish.steps.length ? ' · ' + dish.steps.length + ' 步' : ''}}</view>
+    <view class="logs-head">
+      <text class="card-title">做法{{dish.steps.length ? ' · ' + dish.steps.length + ' 步' : ''}}</text>
+      <view wx:if="{{dish.steps.length}}" class="pill" bindtap="onCookSolo" hover-class="tap" hover-stay-time="100">只做这道</view>
+    </view>
     <view wx:if="{{!dish.steps.length}}" class="none">还没写做法</view>
     <view wx:for="{{dish.steps}}" wx:key="key" class="step">
       <view class="step-no">{{index + 1}}</view>

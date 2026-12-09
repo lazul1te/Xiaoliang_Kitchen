@@ -1,5 +1,4 @@
-// 做饭总结：按月、按年、全部看做菜记录 —— 下厨几次、几道不同的菜、几天在做饭，最常做的菜、谁掌勺、打分最高，
-// 每个月下厨几次（按年、全部），这段时间第一次做的菜，好久没做的菜（全部）。统计都在 utils/stats.js。
+// 做饭总结：按月、按年、全部看记录数、菜数、做饭天数和做菜明细。统计都在 utils/stats.js。
 // 从记录页日历右上角的「总结」进来，看日历上正在看的那个月（?month=2026-09）；从「我的」进来看这个月
 const dishService = require("../../services/dish");
 const logService = require("../../services/log");
@@ -15,7 +14,7 @@ const KINDS = [
 // 这段时间一条记录都没有时说什么
 function emptyTextOf(range, title, current) {
   if (range.kind === "all") return "还没有做菜记录";
-  if (current) return range.kind === "month" ? "这个月还没下厨" : "今年还没下厨";
+  if (current) return range.kind === "month" ? "这个月还没有做菜记录" : "今年还没有做菜记录";
   return `${title}没有做菜记录`;
 }
 

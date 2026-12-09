@@ -31,10 +31,16 @@ function dateToTime(value) {
   return t ? t + 12 * 3600 * 1000 : Date.now();
 }
 
+// 老版本允许单独改关联记录的日期。按整顿的用餐日期展示，已经对齐的保留实际时间。
+function cookedAtForMeal(log, meal) {
+  if (!meal || dateValue(log.cookedAt) === meal.date) return log.cookedAt;
+  return timeOf(`${meal.date} 12:00`) || log.cookedAt;
+}
+
 // 把一条做菜记录整理成统一的格式
 function normalizeLog(l) {
   const now = Date.now();
-  return {
+  const log = {
     _id: text(l._id),
     dishId: text(l.dishId),
     dishName: text(l.dishName), // 记下当时的菜名，菜被删了记录也还看得懂
@@ -48,6 +54,9 @@ function normalizeLog(l) {
     createdAt: Number(l.createdAt) || now,
     updatedAt: Number(l.updatedAt) || now,
   };
+  const mealQty = parseInt(l.mealQty, 10);
+  if (log.mealId && mealQty > 0) log.mealQty = mealQty; // 更正菜品时保留这条记录原来的份数
+  return log;
 }
 
 // 新的在前
@@ -65,15 +74,21 @@ function dayText(ts) {
 function toLogCard(log, dishNames, meals) {
   const name = (dishNames && dishNames[log.dishId]) || log.dishName || "这道菜已经删掉了";
   const meal = meals && log.mealId ? meals[log.mealId] : null;
+  const ownPhoto = log.photoThumb || log.photo;
+  const mealPhoto = meal && (meal.photoThumb || meal.photo);
+  const mealNote = meal && meal.note;
   return {
     _id: log._id,
     dishId: log.dishId,
     dishName: name,
     mealId: log.mealId,
     initial: name.slice(0, 1), // 没有照片时，用菜名第一个字当占位图
-    photo: log.photoThumb || log.photo || (meal ? meal.photoThumb || meal.photo : ""),
+    photo: ownPhoto || mealPhoto || "",
+    photoFromMeal: !ownPhoto && !!mealPhoto,
     stars: log.rating ? "★".repeat(log.rating) + "☆".repeat(5 - log.rating) : "",
-    note: log.note || (meal ? meal.note : ""),
+    note: log.note || mealNote || "",
+    noteFromMeal: !log.note && !!mealNote,
+    hasMeal: !!meal,
     cook: log.cook,
     dayText: dayText(log.cookedAt),
   };
@@ -103,7 +118,7 @@ function groupByMonth(logs, dishNames, meals) {
   return months;
 }
 
-// 做饭日历：某个月的格子，一周一行（周一开头），每天带上那天做了几道菜。month 是 0～11
+// 做饭日历：某个月的格子，一周一行（周一开头），每天带上做菜记录数。month 是 0～11
 function buildMonth(year, month, logs) {
   const counts = {};
   logs.forEach((l) => {
@@ -123,7 +138,7 @@ function buildMonth(year, month, logs) {
   while (cells.length % 7) cells.push({ key: `a${cells.length}`, day: "", date: "", count: 0 });
   const weeks = [];
   for (let i = 0; i < cells.length; i += 7) weeks.push({ key: `w${i}`, days: cells.slice(i, i + 7) });
-  return { title: `${year}年${month + 1}月`, weeks }; // 下厨几次、最常做什么这些在 utils/stats.js（做饭总结）
+  return { title: `${year}年${month + 1}月`, weeks };
 }
 
-module.exports = { timeOf, dateValue, dateToTime, dayText, normalizeLog, sortLogs, toLogCard, groupByMonth, buildMonth };
+module.exports = { timeOf, dateValue, dateToTime, cookedAtForMeal, dayText, normalizeLog, sortLogs, toLogCard, groupByMonth, buildMonth };

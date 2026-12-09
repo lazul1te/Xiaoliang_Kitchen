@@ -3,14 +3,14 @@
     <view class="row" bindtap="onOpenExport" hover-class="tap-row" hover-stay-time="100">
       <view class="row-main">
         <view class="row-title">备份到微信</view>
-        <view class="row-desc">把菜谱、记录和照片打包成一个文件，发到微信或者存到电脑</view>
+        <view class="row-desc">备份当前本本的菜谱、记录和清单，可选带上照片</view>
       </view>
       <text class="arrow">›</text>
     </view>
     <view class="row" bindtap="onOpenImport" hover-class="tap-row" hover-stay-time="100">
       <view class="row-main">
         <view class="row-title">从文件导入</view>
-        <view class="row-desc">从微信聊天选文件，或者粘贴复制的内容</view>
+        <view class="row-desc">恢复备份或批量导入菜谱，选择文件或粘贴文本</view>
       </view>
       <text class="arrow">›</text>
     </view>

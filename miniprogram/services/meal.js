@@ -1,14 +1,14 @@
 // 开饭：把这一顿记下来。存在云数据库的 meals 集合（每条记着是哪本小本本的），一顿饭一条：哪天、哪一顿、点菜单编号、
 // 做了哪些菜、整桌照片、心得；每道做了的菜另外在 cook_logs 里各记一条（带 mealId），「做过几次」、日历照常按记录算。
-// 做了的菜从菜篮拿掉，点菜单收起来（见 plan.js 的 finishMeal）。
+// 开饭的整顿、单道菜记录和菜篮一起由云端结算。
 const cloud = require("./cloud");
 const db = require("./db");
+const book = require("./book");
 const store = require("./store");
 const imageService = require("./image");
 const planService = require("./plan");
-const { newId } = require("../utils/id");
 const { normalizeLog, dateValue, dateToTime } = require("../utils/log");
-const { normalizeMeal } = require("../utils/meal");
+const { normalizeMeal, itemsForMeal } = require("../utils/meal");
 
 const COLLECTION = "meals";
 let focusDate = ""; // 刚记好的那天，记录页打开时直接选中它
@@ -19,87 +19,36 @@ async function listMeals() {
   return store.listMeals();
 }
 
-// 这一顿的 id：在开饭页打开时就定好，网络不好重试时用同一个，不会记两遍
-function newMealId() {
-  return `meal${newId()}`;
-}
-
-const toDoc = (item) => {
-  const doc = Object.assign({}, item);
-  delete doc._openid;
-  return doc;
-};
-
-// 加一条记录，_id 是自己定的。已经有了（上次其实存上了）就算成功
-async function addOnce(name, item) {
-  try {
-    await db.collection(name).add({ data: toDoc(item) });
-  } catch (err) {
-    if (err && err.code === "DUPLICATE" && (await db.findOne(name, item._id))) return;
-    throw err;
-  }
-}
-
-// 记下这一顿。input：
-//   mealId（newMealId() 生成的）、date "2026-10-19"、meal 哪一顿、cook 掌勺、note 心得、photo 整桌照片（手机上的临时文件）、
-//   order 点菜单（plan.js 的 getOrder()，没下单是 null）、dishes [{ dishId, qty, rating }]（做了的菜）
-// 先存每道菜的记录，最后存这一顿：中途失败了，照片还没有记录用到，可以放心删掉；重试时已经存上的会跳过。
-// 返回 { meal, logs }
+// 同一订单重试时沿用已上传的照片。收到云端结算结果以后再清理这次没用上的照片。
 async function finish(input) {
-  await store.ensureLoaded();
-  const dishes = input.dishes.filter((d) => store.getDish(d.dishId));
-  if (!dishes.length) throw new Error("勾上这顿做了的菜");
-  const order = input.order || null;
+  if (book.currentId() !== input.bookId) throw new Error("已经切到另一本，请回点菜单重新打开");
   const now = Date.now();
-  // 今天的用现在的时间，以前的日子记在那天中午（跟补记一样）
   const cookedAt = input.date === dateValue(now) ? now : dateToTime(input.date);
-  const meal = normalizeMeal({
-    _id: input.mealId,
-    no: order ? order.no : 0,
-    date: dateValue(cookedAt),
-    meal: input.meal,
-    items: dishes.map((d) => ({ dishId: d.dishId, dishName: store.getDish(d.dishId).name, qty: d.qty })),
-    flavors: order ? order.flavors : [],
-    note: input.note,
-    orderedBy: order ? order.orderedBy : "",
-    cook: input.cook,
-    createdAt: now,
-    updatedAt: now,
-  });
-  const logs = dishes.map((d, i) =>
-    normalizeLog({
-      _id: `${meal._id}-${i + 1}`,
-      dishId: d.dishId,
-      dishName: store.getDish(d.dishId).name,
-      cookedAt,
-      rating: d.rating,
-      cook: input.cook,
-      mealId: meal._id,
-      createdAt: now + i, // 同一顿的记录按点菜的顺序排
-      updatedAt: now,
-    })
-  );
-  const uploaded = [];
-  try {
-    if (input.photo && !imageService.isCloudFile(input.photo)) {
-      const files = await imageService.uploadCover(input.photo, "logs");
-      uploaded.push(files.cover, files.thumb);
-      meal.photo = files.cover;
-      meal.photoThumb = files.thumb;
-    }
-    await Promise.all(logs.map((l) => addOnce("cook_logs", l)));
-    await addOnce(COLLECTION, meal);
-  } catch (err) {
-    imageService.remove(uploaded);
-    store.sync().catch(() => {}); // 可能存上了一部分，以云上的为准
-    throw cloud.explain(err);
+  const { photo, uploads, order, bookId, expectedItems, acceptChanges, date, meal: which, cook, note, dishes } = input;
+  if (photo && !imageService.isCloudFile(photo) && !uploads.has(photo)) {
+    uploads.set(photo, await imageService.uploadCover(photo, "logs", bookId));
   }
-  store.putMeal(meal);
-  logs.forEach((l) => store.putLog(l));
-  planService.finishMeal(dishes.map((d) => d.dishId));
-  focusDate = meal.date;
-  freshMealId = meal._id;
-  return { meal, logs };
+  const files = uploads.get(photo);
+  const result = await planService.finishOrder(
+    order,
+    { date, meal: which, cook, note, dishes, cookedAt, photo: files ? files.cover : photo, photoThumb: files ? files.thumb : "" },
+    expectedItems,
+    acceptChanges,
+    bookId
+  );
+  const meal = normalizeMeal(result.meal);
+  const logs = result.logs.map(normalizeLog);
+  const keep = [meal.photo, meal.photoThumb];
+  imageService.remove([].concat(...Array.from(uploads.values(), (f) => [f.cover, f.thumb])).filter((id) => !keep.includes(id)));
+  uploads.clear();
+  if (bookId === book.currentId()) {
+    store.putMeal(meal);
+    logs.forEach((log) => store.putLog(log));
+    if (result.repeated) await store.sync().catch(() => {});
+    focusDate = meal.date;
+    freshMealId = result.repeated ? "" : meal._id;
+  }
+  return { meal, logs, repeated: result.repeated };
 }
 
 async function updateOnce(name, id, data) {
@@ -172,8 +121,8 @@ async function reorder(mealId) {
   const meal = store.getMeal(mealId);
   if (!meal) return 0;
   const counts = {};
-  meal.items.forEach((i) => {
-    if (store.getDish(i.dishId)) counts[i.dishId] = i.qty;
+  itemsForMeal(meal, store.listLogs()).forEach((i) => {
+    if (store.getDish(i.dishId)) counts[i.dishId] = (counts[i.dishId] || 0) + i.qty;
   });
   const n = Object.keys(counts).length;
   if (n) planService.addMany(counts);
@@ -213,4 +162,4 @@ function takeFreshMeal() {
   return id;
 }
 
-module.exports = { listMeals, newMealId, finish, update, reorder, removeIfEmpty, setFocusDate, takeFocusDate, takeFreshMeal };
+module.exports = { listMeals, finish, update, reorder, removeIfEmpty, setFocusDate, takeFocusDate, takeFreshMeal };

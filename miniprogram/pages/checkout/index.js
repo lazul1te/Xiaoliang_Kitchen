@@ -66,6 +66,7 @@ Page({
     const form = editing
       ? { date: order.date, meal: order.meal, flavors: order.flavors, note: order.note, orderedBy: order.orderedBy, cook: order.cook }
       : { date: dateValue(now), meal: mealByTime(now), flavors: [], note: "", orderedBy: storage.get(ORDER_NAME_KEY) || "", cook: storage.get(COOK_NAME_KEY) || "" };
+    this.order = editing ? order : null;
     const today = dateValue(now);
     if (editing) wx.setNavigationBarTitle({ title: "改点菜单" });
     this.setData({
@@ -90,6 +91,8 @@ Page({
       ui.toast(ui.errorText(err));
     }
     const basket = planService.getBasket();
+    this.bookId = bookService.currentId();
+    this.basket = basket;
     const planned = dishes.filter((d) => basket[d._id]).map((dish) => ({ dish, qty: basket[dish._id] }));
     const form = this.data.form;
     this.setData({
@@ -200,11 +203,16 @@ Page({
     } catch (err) {} // 记不住名字不影响下单
     wx.showLoading({ title: "正在下单", mask: true });
     try {
-      await planService.placeOrder(form);
+      await planService.placeOrder(form, this.basket, this.bookId);
     } catch (err) {
       wx.hideLoading();
       this.busy = false;
-      ui.alert("没下成", ui.errorText(err));
+      if (err.code === "BASKET_CHANGED" || err.code === "EMPTY_BASKET") {
+        await planService.sync().catch(() => {});
+        await this.load();
+      }
+      const uncertain = ["NETWORK", "TIMEOUT", "SERVER"].includes(err.code);
+      await ui.alert(uncertain ? "暂未确认下单" : "没下成", ui.errorText(err));
       return;
     }
     wx.hideLoading();
@@ -217,19 +225,39 @@ Page({
     wx.switchTab({ url: "/pages/today/index" }); // 那边盖个「已下单」的章
   },
 
-  saveEdit() {
+  async saveEdit() {
+    if (this.busy) return;
+    this.busy = true;
     try {
-      planService.updateOrder(this.data.form);
+      await planService.updateOrder(this.data.form, this.order, this.bookId);
     } catch (err) {
-      ui.alert("没改成", ui.errorText(err));
+      await this.onOrderConflict(err, "没改成");
       return;
+    } finally {
+      this.busy = false;
     }
     wx.navigateBack({ success: () => ui.toast("改好了") });
   },
 
+  async onOrderConflict(err, title) {
+    await ui.alert(title, ui.errorText(err));
+    if (err.code !== "ORDER_GONE" && err.code !== "ORDER_CHANGED") return;
+    await planService.sync().catch(() => {});
+    const order = planService.getOrder();
+    if (!order || order.id !== this.order.id) {
+      wx.navigateBack();
+      return;
+    }
+    const { date, meal, flavors, note, orderedBy, cook } = order;
+    this.order = order;
+    this.setData({ form: { date, meal, flavors, note, orderedBy, cook }, dateLabel: dateText(date), flavorChips: this.flavorChips(flavors) });
+    await this.load();
+  },
+
   // 撤单（只在改一改里）：点的菜还在菜篮里；编号不占，再下单还是这个号。一起做的进度清掉
   async onCancelOrder() {
-    const cooking = !!cookSession.load();
+    if (this.busy || !this.order) return;
+    const cooking = !!cookSession.load(this.order, this.bookId);
     const ok = await ui.confirm({
       title: "撤掉这张点菜单？",
       content: `点的菜还在菜篮里，改好了可以再下单，编号还是这个。${cooking ? "一起做的进度会清掉。" : ""}`,
@@ -237,8 +265,16 @@ Page({
       danger: true,
     });
     if (!ok) return;
-    planService.cancelOrder();
-    cookSession.clear();
+    this.busy = true;
+    try {
+      await planService.cancelOrder(this.order, this.bookId);
+    } catch (err) {
+      await this.onOrderConflict(err, "没撤成");
+      return;
+    } finally {
+      this.busy = false;
+    }
+    cookSession.clear(this.order, this.bookId);
     wx.navigateBack({ success: () => ui.toast("撤掉了") });
   },
 

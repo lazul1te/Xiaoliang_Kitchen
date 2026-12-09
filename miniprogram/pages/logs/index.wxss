@@ -210,6 +210,24 @@
   border-radius: 16rpx;
 }
 
+.log-photo-source {
+  position: absolute;
+  top: 26rpx;
+  left: 26rpx;
+  padding: 1rpx 8rpx;
+  border-radius: 10rpx;
+  background: rgba(59, 59, 66, 0.72);
+  color: #fff;
+  font-size: var(--fs-tiny);
+}
+
+.log-meal-link {
+  display: inline-block;
+  padding-top: 10rpx;
+  color: var(--wood);
+  font-size: var(--fs-small);
+}
+
 /* 没有照片：和菜品卡片一样，用菜名第一个字 */
 .log-photo-empty {
   display: flex;

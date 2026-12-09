@@ -9,9 +9,10 @@
 const { cloud, errorText } = require("./lib/common");
 const books = require("./lib/books");
 const data = require("./lib/data");
+const orders = require("./lib/orders");
 const photos = require("./lib/photos");
 
-const ACTIONS = Object.assign({}, books.actions, data.actions, photos.actions);
+const ACTIONS = Object.assign({}, books.actions, data.actions, orders.actions, photos.actions);
 const MAX_BATCH = 50;
 
 async function run(ctx, call) {

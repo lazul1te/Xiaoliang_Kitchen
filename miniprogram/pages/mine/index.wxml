@@ -27,7 +27,7 @@
     </view>
     <view class="stat" bindtap="onGoLogs" hover-class="tap-card" hover-stay-time="100">
       <view class="stat-num">{{stats.cooked}}</view>
-      <view class="stat-label">次下厨</view>
+      <view class="stat-label">条做菜记录</view>
     </view>
   </view>
 

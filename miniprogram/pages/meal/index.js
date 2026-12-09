@@ -36,7 +36,7 @@ Page({
     stars: [1, 2, 3, 4, 5],
   },
 
-  async onLoad(options) {
+  async onLoad(options = {}) {
     if (options.id) {
       await this.loadMeal(options.id);
       return;
@@ -46,6 +46,7 @@ Page({
     try {
       dishes = await dishService.listDishes();
       logs = await logService.listLogs().catch(() => []);
+      await planService.sync().catch(() => {});
     } catch (err) {
       await ui.alert("没读到数据", ui.errorText(err));
       wx.navigateBack();
@@ -59,9 +60,12 @@ Page({
       return;
     }
     const order = plan.order;
-    if (!order) {
+    if (!order || (options.orderId && options.orderId !== order.id)) {
       // 点菜单撤掉了（可能是家人在别的手机上撤的）
-      await ui.alert("还没下单", "先下单，做好了再来开饭");
+      await ui.alert(
+        options.orderId ? "这张点菜单已结束" : "还没下单",
+        options.orderId ? "回点菜单看看现在进行到哪了" : "先下单，做好了再来开饭"
+      );
       wx.navigateBack();
       return;
     }
@@ -72,10 +76,12 @@ Page({
     const date = /^\d{4}-\d{2}-\d{2}$/.test(want) && want <= today ? want : today;
     const cook = order.cook || storage.get(COOK_NAME_KEY) || "";
     // 从一起做过来：点过「做好了」的勾上，没点的先不勾（一道都没点就全勾上）
-    const session = options.from === "cook" ? cookSession.load() : null;
+    const session = options.from === "cook" ? cookSession.load(order) : null;
     const doneIds = session ? planned.filter((d) => session.done[d._id]).map((d) => d._id) : [];
     const checked = (id) => !doneIds.length || doneIds.indexOf(id) >= 0;
-    this.mealId = mealService.newMealId(); // 重试时用同一个，不会记两遍
+    this.bookId = bookService.currentId();
+    this.photoUploads = new Map();
+    this.basket = plan.items;
     this.order = order;
     this.setData({
       ready: true,
@@ -206,6 +212,26 @@ Page({
 
   // ---------- 记下来 ----------
 
+  async refreshOrder() {
+    await planService.sync().catch(() => {});
+    const { order, items } = planService.getPlan();
+    if (bookService.currentId() !== this.bookId || !order || order.id !== this.order.id) {
+      wx.navigateBack();
+      return;
+    }
+    this.order = order;
+    this.basket = items;
+    const current = this.data.dishes;
+    const dishes = await dishService.listDishes();
+    this.setData({
+      dishes: dishes.filter((dish) => items[dish._id]).map((dish) => {
+        const previous = current.find((row) => row.dishId === dish._id);
+        return { dishId: dish._id, name: dish.name, qty: items[dish._id], checked: !!(previous && previous.checked), rating: previous ? previous.rating : 0 };
+      }),
+    });
+    this.countMade();
+  },
+
   async onSave() {
     if (this.saving) return;
     if (this.data.isEdit) {
@@ -220,32 +246,52 @@ Page({
     this.saving = true;
     wx.showLoading({ title: "正在记下来", mask: true });
     const { date, meal, cook, note, photo } = this.data;
+    const input = {
+      date, meal, cook, note, photo,
+      order: this.order,
+      bookId: this.bookId,
+      uploads: this.photoUploads,
+      expectedItems: this.basket,
+      dishes: made.map((d) => ({ dishId: d.dishId, qty: d.qty, rating: d.rating })),
+    };
+    let result;
     try {
-      await mealService.finish({
-        mealId: this.mealId,
-        date,
-        meal,
-        cook,
-        note,
-        photo,
-        order: this.order,
-        dishes: made.map((d) => ({ dishId: d.dishId, qty: d.qty, rating: d.rating })),
+      result = await mealService.finish(input).catch(async (err) => {
+        if (err.code !== "BASKET_CHANGED") throw err;
+        wx.hideLoading();
+        const ok = await ui.confirm({
+          title: "家人刚改过菜篮",
+          content: "可以按这页勾选的菜和份数记下来，剩下的菜会留在菜篮里。也可以先看一眼更新后的菜篮。",
+          confirmText: "按这页记",
+          cancelText: "看菜篮",
+        });
+        if (!ok) {
+          await this.refreshOrder();
+          return null;
+        }
+        wx.showLoading({ title: "正在记下来", mask: true });
+        return mealService.finish(Object.assign({}, input, { acceptChanges: true }));
       });
     } catch (err) {
       wx.hideLoading();
-      this.saving = false;
-      ui.alert("没记上", ui.errorText(err));
+      const uncertain = ["NETWORK", "TIMEOUT", "SERVER"].includes(err.code);
+      const message = ui.errorText(err);
+      await ui.alert(uncertain ? "暂未确认开饭" : "没记上", uncertain ? `${message}。可以在这页重试，同一单只记一顿。` : message);
+      if (["BASKET_REDUCED", "ORDER_CHANGED", "ORDER_GONE"].includes(err.code)) await this.refreshOrder();
       return;
+    } finally {
+      wx.hideLoading();
+      this.saving = false;
     }
-    wx.hideLoading();
-    cookSession.clear(); // 这顿记好了，一起做的进度不用了
-    if (cook) {
+    if (!result) return;
+    cookSession.clear(this.order, this.bookId);
+    if (cook && !result.repeated) {
       try {
         storage.set(COOK_NAME_KEY, cook);
       } catch (err) {}
     }
     // 去记录页看这一天，那边给这一顿盖个「已开饭」的章
-    wx.switchTab({ url: "/pages/logs/index" });
+    wx.switchTab({ url: "/pages/logs/index", success: () => { if (result.repeated) ui.toast("这顿已经记好了"); } });
   },
 
   async saveEdit() {

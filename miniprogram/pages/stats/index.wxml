@@ -21,7 +21,7 @@
 
   <block wx:else>
     <view class="card nums">
-      <view class="num"><view class="num-v">{{s.count}}</view><view class="num-k">次下厨</view></view>
+      <view class="num"><view class="num-v">{{s.count}}</view><view class="num-k">条做菜记录</view></view>
       <view class="num"><view class="num-v">{{s.dishCount}}</view><view class="num-k">道不同的菜</view></view>
       <view class="num"><view class="num-v">{{s.days}}</view><view class="num-k">天在做饭</view></view>
     </view>
@@ -44,14 +44,14 @@
 
     <!-- 谁掌勺：写了名字的记录 -->
     <view wx:if="{{s.cooks.length}}" class="card">
-      <view class="card-title">谁掌勺</view>
+      <view class="card-title">谁掌勺（已填的记录）</view>
       <view class="split">
         <view wx:for="{{s.cooks}}" wx:key="name" class="split-part" style="flex: {{item.count}}; background: {{item.color}}"></view>
       </view>
       <view class="legend">
         <view wx:for="{{s.cooks}}" wx:key="name" class="legend-item">
           <view class="legend-dot" style="background: {{item.color}}"></view>
-          <text>{{item.name}} {{item.count}} 次 · {{item.pct}}%</text>
+          <text>{{item.name}} {{item.count}} 条 · {{item.pct}}%</text>
         </view>
       </view>
     </view>
@@ -66,9 +66,9 @@
       </view>
     </view>
 
-    <!-- 每个月下厨几次：按年看这一年，全部看最近 12 个月 -->
+    <!-- 按年看这一年每月的做菜记录，全部看最近 12 个月 -->
     <view wx:if="{{s.chart.length}}" class="card">
-      <view class="card-title">{{kind === 'year' ? '每个月下厨几次' : '最近 12 个月'}}</view>
+      <view class="card-title">{{kind === 'year' ? '每月做菜记录' : '最近 12 个月的做菜记录'}}</view>
       <view class="chart">
         <view wx:for="{{s.chart}}" wx:key="key" class="col {{item.current ? 'now' : ''}}">
           <text class="col-n">{{item.count || ''}}</text>

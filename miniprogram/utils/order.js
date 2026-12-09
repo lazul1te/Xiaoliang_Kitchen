@@ -37,6 +37,8 @@ function normalizeOrder(o) {
     if (s && flavors.indexOf(s) < 0 && flavors.length < 8) flavors.push(s);
   });
   return {
+    id: o.id || `legacy-${Number(o.no)}-${Number(o.orderedAt) || 0}`,
+    revision: Number(o.revision) || 1,
     no: Number(o.no),
     date: isDate(o.date) ? o.date : dateValue(Number(o.orderedAt) || Date.now()),
     meal: MEALS.indexOf(o.meal) >= 0 ? o.meal : "晚饭",
@@ -75,6 +77,7 @@ function ticketOf(order, planned) {
     added: qty > (order.items[dish._id] || 0), // 下单以后又点的
   }));
   return {
+    id: order.id,
     no: order.no,
     noText: orderNoText(order.no),
     date: order.date,

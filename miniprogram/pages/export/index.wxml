@@ -1,6 +1,8 @@
 <view class="export">
   <view class="card">
-    <view class="para">菜谱存在微信云开发的免费环境里（活动写的是到 2026 年底）。隔一阵子备份一次，万一以后要搬家，有这个文件就能完整搬走。</view>
+    <view wx:if="{{bookName}}" class="para">正在备份「{{bookName}}」</view>
+    <view wx:else class="para">备份当前小本本</view>
+    <view class="hint">文件包含菜谱、记录、菜篮、库存和想吃清单。要带走原图，请勾选照片。</view>
   </view>
 
   <view wx:if="{{summary}}" class="card">
@@ -28,6 +30,7 @@
       </view>
       <view class="btn-mid step-btn {{status === 'working' ? 'disabled' : ''}}" bindtap="onBuild" hover-class="tap" hover-stay-time="100">{{status === 'ready' ? '重新生成' : '生成'}}</view>
     </view>
+    <view wx:for="{{file.warnings}}" wx:key="key" class="hint">{{item.text}}</view>
     <view class="step">
       <view class="step-no">2</view>
       <view class="step-main">

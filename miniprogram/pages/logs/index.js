@@ -1,4 +1,4 @@
-// 记录：上面是做饭日历（哪天做了几道菜一眼就能看到），下面是做菜记录。
+// 记录：上面是做饭日历和每天的记录数，下面是做菜记录。
 // 日历默认收起，只显示一周；点「展开整月」看整月，展开时左右滑换月。右上角「总结」进做饭总结（pages/stats）。
 // 点日历上的某一天，只看那天的记录；点没做饭的日子可以补记一条。
 // 开饭时记的菜跟别的记录一样一道菜一条（自己没照片、心得时用这顿的整桌照片和心得）；按顿看在「点菜单记录」里
@@ -102,7 +102,7 @@ Page({
       cal,
       weeks: this.data.calOpen ? cal.weeks : [cal.weeks[this.focusWeek(cal)]],
       dayLogs: cards,
-      dayTitle: selected ? `${dayText(timeOf(selected))} · 做了 ${dayLogs.length} 道菜` : "",
+      dayTitle: selected ? `${dayText(timeOf(selected))} · ${dayLogs.length} 条做菜记录` : "",
     });
   },
 
@@ -190,6 +190,10 @@ Page({
 
   onOpenLog(e) {
     wx.navigateTo({ url: `/pages/log-edit/index?id=${e.currentTarget.dataset.id}` });
+  },
+
+  onOpenMeal(e) {
+    wx.navigateTo({ url: `/pages/orders/index?mealId=${e.currentTarget.dataset.id}` });
   },
 
   // 记一笔：点开了某一天就记在那天，不然记在今天。同一天可以记好几道

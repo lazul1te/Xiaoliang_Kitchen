@@ -47,6 +47,13 @@
   color: #fff;
 }
 
+.meal-photo-label {
+  position: absolute;
+  top: 16rpx;
+  left: 16rpx;
+  margin-left: 0;
+}
+
 /* ---------- 表单 ---------- */
 
 .field {
@@ -70,6 +77,34 @@
 .value {
   flex: 1;
   font-size: 28rpx;
+}
+
+.meal-actions {
+  justify-content: space-between;
+  min-height: 66rpx;
+}
+
+.meal-action {
+  padding: 12rpx 0 12rpx 16rpx;
+  color: var(--wood);
+  font-size: var(--fs-small);
+}
+
+.meal-hint {
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+
+.meal-note {
+  margin-top: 16rpx;
+}
+
+.meal-note-text {
+  margin-top: 6rpx;
+  color: var(--text-2);
+  font-size: var(--fs-sub);
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 /* 选项会换行的一行（日期、掌勺）：标签靠上 */

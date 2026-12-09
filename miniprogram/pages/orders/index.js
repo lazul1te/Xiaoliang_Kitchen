@@ -1,6 +1,5 @@
 // 点菜单记录：最上面是正在进行的那一单（点一下回菜篮），下面是开过饭的点菜单，新的在前，按月分组。
-// 撤掉的单不记（编号也不占）。每单跟记录页的「一顿饭」卡片一样：能再来一单、分享这顿饭，点菜名看那条做菜记录；
-// 以前没下单就开饭的那几顿没有编号，在「记录」页里
+// 开饭记录可分享、复点，点菜名编辑做菜记录。带 mealId 打开时也能查看无编号的整顿。
 const dishService = require("../../services/dish");
 const logService = require("../../services/log");
 const mealService = require("../../services/meal");
@@ -8,7 +7,6 @@ const planService = require("../../services/plan");
 const photoService = require("../../services/photo");
 const ui = require("../../utils/ui");
 const ticketUtil = require("../../utils/ticket");
-const { toLogCard } = require("../../utils/log");
 const { mealCard, mealTicket } = require("../../utils/meal");
 const { dateText, ticketOf } = require("../../utils/order");
 
@@ -20,13 +18,23 @@ const byDateDesc = (a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : b.cre
 Page({
   data: {
     loaded: false,
+    focused: false,
     current: null, // 正在进行的那一单 { noText, title, dishesText, peopleText }
     months: [], // [{ title: "2026年10月", cards: [一顿饭的卡片] }]
     count: 0, // 开过饭的点菜单一共几单
     unnumbered: 0, // 以前没下单就开饭的几顿（在「记录」页里）
   },
 
+  onLoad(options) {
+    this.focusMealId = (options && options.mealId) || "";
+    if (this.focusMealId) {
+      wx.setNavigationBarTitle({ title: "这顿饭" });
+      this.setData({ focused: true });
+    }
+  },
+
   onShow() {
+    if (this.focusMealId) return dishService.sync().catch(() => {}).then(() => this.load());
     this.load();
     // 家人可能刚开过饭，隔一会儿回来就去云上看看
     dishService.refreshIfStale().then((changed) => {
@@ -57,20 +65,19 @@ Page({
     dishes.forEach((d) => {
       this.names[d._id] = d.name;
     });
-    this.meals = {};
-    meals.forEach((m) => {
-      this.meals[m._id] = m;
-    });
-    this.logs = logs;
-    // 每一顿的做菜记录（卡片）
-    const byMeal = {};
+    const byMeal = new Map();
     logs.forEach((l) => {
-      if (!l.mealId || !this.meals[l.mealId]) return;
-      (byMeal[l.mealId] = byMeal[l.mealId] || []).push(toLogCard(l, this.names));
+      if (!l.mealId || !l.dishId) return;
+      if (!byMeal.has(l.mealId)) byMeal.set(l.mealId, []);
+      byMeal.get(l.mealId).push(l);
     });
+    const recorded = meals.filter((m) => byMeal.has(m._id));
+    this.meals = new Map(recorded.map((m) => [m._id, m]));
+    this.logsByMeal = byMeal;
+    const focused = !!this.focusMealId;
     const months = [];
-    meals
-      .filter((m) => m.no > 0)
+    recorded
+      .filter((m) => (focused ? m._id === this.focusMealId : m.no > 0))
       .sort(byDateDesc)
       .forEach((m) => {
         const [y, mo] = m.date.split("-");
@@ -80,14 +87,15 @@ Page({
           month = { title, cards: [] };
           months.push(month);
         }
-        month.cards.push(Object.assign(mealCard(m, byMeal[m._id] || []), { title: `${dateText(m.date)} · ${m.meal}`, date: m.date }));
+        month.cards.push(Object.assign(mealCard(m, byMeal.get(m._id), this.names), { title: `${dateText(m.date)} · ${m.meal}`, date: m.date }));
       });
     this.setData({
       loaded: true,
-      current: this.currentOrder(dishes),
+      focused,
+      current: focused ? null : this.currentOrder(dishes),
       months,
       count: months.reduce((n, m) => n + m.cards.length, 0),
-      unnumbered: meals.filter((m) => !m.no).length,
+      unnumbered: recorded.filter((m) => !m.no).length,
     });
   },
 
@@ -115,6 +123,12 @@ Page({
     wx.switchTab({ url: "/pages/menu/index" });
   },
 
+  onShowAllOrders() {
+    this.focusMealId = "";
+    wx.setNavigationBarTitle({ title: "点菜单记录" });
+    return this.load();
+  },
+
   // ---------- 一顿饭的卡片（templates/meal-card.wxml） ----------
 
   // 改一改这一顿：整桌照片、哪天、哪一顿、掌勺、心得、每道菜的分数
@@ -123,7 +137,7 @@ Page({
   },
 
   onOpenLog(e) {
-    wx.navigateTo({ url: `/pages/log-edit/index?id=${e.currentTarget.dataset.id}` });
+    wx.navigateTo({ url: `/pages/log-edit/index?id=${e.currentTarget.dataset.id}&fromOrders=1` });
   },
 
   // 再来一单：这顿的菜按当时的份数放回菜篮
@@ -139,11 +153,12 @@ Page({
 
   // 分享这顿饭：盖着「已开饭」的小票，最上面是整桌照片
   async onShareMeal(e) {
-    const meal = this.meals[e.currentTarget.dataset.id];
+    const meal = this.meals.get(e.currentTarget.dataset.id);
     if (!meal) return;
-    const logs = this.logs.filter((l) => l.mealId === meal._id);
-    const photo = meal.photo ? await photoService.urlOf(meal.photo) : "";
-    await ticketUtil.shareTicket(this, mealTicket(meal, logs, this.names), photo);
+    const ticket = mealTicket(meal, this.logsByMeal.get(meal._id), this.names);
+    const photoId = meal.photo || meal.photoThumb;
+    const photo = photoId ? await photoService.urlOf(photoId) : "";
+    await ticketUtil.shareTicket(this, ticket, photo);
   },
 
   // 在记录里看：去记录页，选中那天

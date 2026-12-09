@@ -9,9 +9,11 @@ const fileUtil = require("../../utils/file");
 Page({
   data: {
     status: "idle", // idle 还没选文件 / ready 选好了 / working 导入中 / done 导完了
-    file: null, // { name, dishCount, newCount, skipNames, skipText, logCount, photoCount }
+    file: null,
     progress: "",
-    result: null, // { added, skipped, logsAdded }
+    result: null,
+    report: null,
+    canRetry: false,
   },
 
   onChoose() {
@@ -26,24 +28,29 @@ Page({
   },
 
   async readFile(tempFile) {
+    if (this.data.status === "working") return;
+    const selection = (this.selection || 0) + 1;
+    this.selection = selection;
     try {
       const { data, summary } = await importService.readFile(tempFile.path);
-      this.showReady(data, summary, tempFile.name);
+      if (this.selection === selection && this.data.status !== "working") this.showReady(data, summary, tempFile.name);
     } catch (err) {
-      ui.alert("打不开这个文件", ui.errorText(err));
+      if (this.selection === selection) ui.alert("打不开这个文件", ui.errorText(err));
     }
   },
 
   // 粘贴：读剪贴板里复制的文字
   async onPaste() {
     if (this.data.status === "working") return;
+    const selection = (this.selection || 0) + 1;
+    this.selection = selection;
     const text = await fileUtil.readClipboard();
-    if (text === null) return;
+    if (text === null || this.selection !== selection || this.data.status === "working") return;
     try {
       const { data, summary } = await importService.readText(text);
-      this.showReady(data, summary, "复制的内容");
+      if (this.selection === selection && this.data.status !== "working") this.showReady(data, summary, "复制的内容");
     } catch (err) {
-      ui.alert("导入不了", ui.errorText(err));
+      if (this.selection === selection) ui.alert("导入不了", ui.errorText(err));
     }
   },
 
@@ -52,24 +59,44 @@ Page({
     this.setData({
       status: "ready",
       result: null,
-      file: Object.assign(summary, { name, skipText: summary.skipNames.join("、") }),
+      report: null,
+      canRetry: false,
+      file: Object.assign({}, summary, {
+        name,
+        skipText: summary.skipNames.join("、"),
+        sourceWarningText: summary.sourceWarnings.join("、"),
+      }),
     });
   },
 
   async onImport() {
-    if (this.data.status !== "ready") return;
-    if (!this.data.file.newCount) {
-      ui.toast("这些菜都已经有了");
-      return;
-    }
+    if (this.data.status !== "ready" && !(this.data.status === "done" && this.data.canRetry)) return;
+    this.selection = (this.selection || 0) + 1;
     this.setData({ status: "working", progress: "准备导入…" });
     try {
-      const result = await importService.importData(this.importing, (progress) => this.setData({ progress }));
-      this.setData({ status: "done", result });
-      if (result.logsError) ui.alert("菜谱导进来了，做菜记录没导进去", result.logsError);
+      const result = await importService.importData(this.importing, (progress) => this.setData({ progress }), {
+        bookId: this.data.file.bookId,
+        detailed: true,
+      });
+      const { added, skipped, logsAdded, logsError, ...report } = result;
+      report.sections = report.sections.filter((row) => row.written || row.skipped || row.failed || row.message);
+      const canRetry = report.sections.some((row) => row.failed || (row.key === "plan" && row.message));
+      this.setData({ status: "done", result: { added, skipped, logsAdded, logsError }, report, canRetry });
+      const logs = report.sections.find((row) => row.key === "logs");
+      if (added && logs && logs.failed && !logs.written) {
+        ui.alert("菜谱导进来了，做菜记录没导进去", logs.message);
+      } else if (this.data.file.dishCount && !canRetry && !report.unavailablePhotos && !report.uncheckedPhotos && !report.sections.some((row) => row.written)) {
+        ui.toast("这些菜都已经有了");
+      }
     } catch (err) {
-      this.setData({ status: "ready" });
-      ui.alert("导入失败", `${ui.errorText(err)}\n已经导进来的菜不会重复，可以再导入一次。`);
+      if (err.code === "BOOK_CHANGED") {
+        this.importing = null;
+        this.setData({ status: "idle", file: null, result: null, report: null, canRetry: false });
+        ui.alert("请确认导入目标", ui.errorText(err));
+      } else {
+        this.setData({ status: "ready" });
+        ui.alert("导入中断", `${ui.errorText(err)}\n可用同一份文件补导，已写入的内容会检查是否重复。`);
+      }
     }
   },
 

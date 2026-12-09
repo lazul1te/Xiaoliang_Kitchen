@@ -8,16 +8,16 @@
   <view class="head">
     <view class="av lg {{book.family ? 'fam' : ''}}">{{book.initial}}</view>
     <view class="head-name">{{book.name}}</view>
-    <view class="head-sub">{{book.family ? '家庭本本 · ' + members.length + ' 人，大家都能看、都能改' : '个人本本 · 只有你能看'}}</view>
-    <view wx:if="{{!isCurrent}}" class="pill pri head-switch" bindtap="onSwitchHere" hover-class="tap" hover-stay-time="100">切到这本</view>
+    <view class="head-sub">{{book.deleting ? '删除还没完成' : (book.family ? '家庭本本 · ' + members.length + ' 人，大家都能看、都能改' : '个人本本 · 只有你能看')}}</view>
+    <view wx:if="{{!isCurrent && !book.deleting}}" class="pill pri head-switch" bindtap="onSwitchHere" hover-class="tap" hover-stay-time="100">切到这本</view>
   </view>
 
-  <view wx:if="{{created}}" class="card tip">
+  <view wx:if="{{created && !book.deleting}}" class="card tip">
     <view class="tip-title">建好啦！</view>
     <view class="para">把下面的家庭码告诉家人，或者点「邀请家人」发卡片给 TA。TA 申请以后，在这一页点「同意」，就能一起记了。</view>
   </view>
 
-  <view class="card list">
+  <view wx:if="{{!book.deleting}}" class="card list">
     <view class="li" bindtap="onRename" hover-class="tap-row" hover-stay-time="100">
       <text class="li-k">名字</text>
       <text class="li-v">{{book.name}}</text>
@@ -30,7 +30,7 @@
     </view>
   </view>
 
-  <block wx:if="{{book.family}}">
+  <block wx:if="{{book.family && !book.deleting}}">
     <!-- 家庭码：大家都看得到，本主能换 -->
     <view class="card">
       <view class="row-head">
@@ -74,13 +74,25 @@
         <view wx:if="{{book.owner && !item.me}}" class="remove" data-id="{{item.id}}" data-name="{{item.label}}" bindtap="onRemoveMember" hover-class="tap" hover-stay-time="100">移出</view>
       </view>
     </view>
-
-    <view class="leave" bindtap="onLeave" hover-class="tap" hover-stay-time="100">退出这本</view>
   </block>
 
+  <view wx:if="{{book.family}}" class="leave" bindtap="onLeave" hover-class="tap" hover-stay-time="100">{{book.deleting ? '继续删除这本' : (members.length === 1 ? '删除这本' : '退出这本')}}</view>
   <view wx:else class="card">
     <view class="para">这是只有你能看的个人本本，不能邀请别人。想和家人一起记，新建一本家庭本本，可以把这里的菜复制过去。</view>
     <view class="btn-outline new-btn" bindtap="onNewBook" hover-class="tap" hover-stay-time="100">新建家庭本本</view>
+  </view>
+</view>
+
+<view wx:if="{{deleteTarget}}" class="sheet-mask {{deleteClosing ? 'closing' : ''}}" bindtap="onCloseDelete">
+  <view class="sheet" catchtap="noop">
+    <view class="sheet-title">{{deleteTarget.deleting ? '继续删除这本？' : '删掉这本？'}}</view>
+    <view wx:if="{{deleteTarget.deleting}}" class="para">「{{deleteTarget.name}}」还有数据待清理。继续删除会清理剩下的菜谱、记录和照片。</view>
+    <view wx:else class="para">你是「{{deleteTarget.name}}」里最后一位成员。删掉以后，这本的菜谱、记录和照片都找不回来。</view>
+    <view wx:if="{{!deleteTarget.deleting}}" class="btn-primary delete-backup" bindtap="onBackupBeforeDelete" hover-class="tap" hover-stay-time="100">先备份这本</view>
+    <view class="sheet-foot">
+      <view class="btn-outline sheet-btn" bindtap="onCloseDelete" hover-class="tap" hover-stay-time="100">取消</view>
+      <view class="btn-outline sheet-btn delete-confirm" bindtap="onConfirmDelete" hover-class="tap" hover-stay-time="100">{{deleteTarget.deleting ? '继续删除' : '删掉这本'}}</view>
+    </view>
   </view>
 </view>
 

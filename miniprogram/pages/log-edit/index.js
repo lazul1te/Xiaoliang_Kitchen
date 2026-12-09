@@ -3,6 +3,7 @@ const dishService = require("../../services/dish");
 const logService = require("../../services/log");
 const planService = require("../../services/plan");
 const mealService = require("../../services/meal");
+const cookSession = require("../../services/cook-session");
 const imageService = require("../../services/image");
 const ui = require("../../utils/ui");
 const { dateValue, dateToTime } = require("../../utils/log");
@@ -22,7 +23,10 @@ Page({
     form: null, // { _id, dishId, date, photo, rating, note, cook }
     isEdit: false,
     dishLocked: false, // 从某道菜进来的，不用再选菜
-    mealPhoto: "", // 开饭时记的、自己没照片：显示这顿的整桌照片（只能换，不能删）
+    mealId: "",
+    mealPhoto: "",
+    mealNote: "",
+    detachFromMeal: false,
     dishName: "",
     showDishPicker: false, // 选菜面板
     today: "",
@@ -36,7 +40,10 @@ Page({
     removeFromPlan: false,
   },
 
-  async onLoad(options) {
+  async onLoad(options = {}) {
+    this.options = options;
+    this.solo = !options.id && options.solo === "1" && !!options.dishId;
+    this.fromOrders = options.fromOrders === "1";
     let log = null;
     let logs = [];
     let meal = null;
@@ -55,26 +62,32 @@ Page({
       wx.navigateBack();
       return;
     }
-    // 开饭时记的：自己没照片、心得的，跟记录页的卡片一样显示这顿的整桌照片和心得
-    const mealPhoto = log && !log.photo && meal ? meal.photo : "";
-    this.mealNote = log && !log.note && meal ? meal.note : "";
     const form = log
-      ? { _id: log._id, dishId: log.dishId, date: dateValue(log.cookedAt), photo: log.photo || mealPhoto, rating: log.rating, note: log.note || this.mealNote, cook: log.cook }
+      ? { _id: log._id, dishId: log.dishId, date: dateValue(log.cookedAt), photo: log.photo, rating: log.rating, note: log.note, cook: log.cook }
       : { _id: "", dishId: options.dishId || "", date: this.startDate(options.date), photo: "", rating: 0, note: "", cook: logService.getCookName() };
     // 修改记录时日期没动，就保留原来的时间
     this.originalDate = form.date;
     this.originalCookedAt = log ? log.cookedAt : 0;
+    this.hasOwnPhoto = !!(log && (log.photo || log.photoThumb));
     wx.setNavigationBarTitle({ title: log ? "修改记录" : "打卡" });
     this.setData({
       form,
       isEdit: !!log,
       dishLocked: !log && !!options.dishId,
-      mealPhoto,
+      mealId: meal ? meal._id : "",
+      mealPhoto: meal ? meal.photo || meal.photoThumb : "",
+      mealNote: meal ? meal.note : "",
       today: dateValue(Date.now()),
       yesterday: dateValue(Date.now() - 24 * 3600 * 1000),
       cookNames: recentCooks(logs, logService.getCookName()),
     });
     this.refreshDish();
+  },
+
+  onShow() {
+    if (!this.viewingMeal) return;
+    this.viewingMeal = false;
+    if (!this.dirty) return this.onLoad(this.options);
   },
 
   // 从日历上点某一天来补记的，日期就用那天（不能晚于今天）
@@ -86,7 +99,7 @@ Page({
   refreshDish() {
     const index = this.dishes.findIndex((d) => d._id === this.data.form.dishId);
     const dish = this.dishes[index];
-    const inPlan = !this.data.isEdit && !!dish && !!planService.getBasket()[dish._id];
+    const inPlan = !this.solo && !this.data.isEdit && !!dish && !!planService.getBasket()[dish._id];
     this.setData({
       dishName: dish ? dish.name : this.data.form.dishId ? "这道菜已经删掉了" : "",
       showPlanOption: inPlan,
@@ -138,11 +151,13 @@ Page({
   },
 
   onQuickDate(e) {
+    if (this.data.mealId && !this.data.detachFromMeal) return;
     this.setData({ "form.date": e.currentTarget.dataset.date });
     this.markDirty();
   },
 
   onDateChange(e) {
+    if (this.data.mealId && !this.data.detachFromMeal) return;
     this.setData({ "form.date": e.detail.value });
     this.markDirty();
   },
@@ -184,7 +199,38 @@ Page({
   },
 
   onTogglePlan() {
+    if (!this.data.showPlanOption || this.solo) return;
     this.setData({ removeFromPlan: !this.data.removeFromPlan });
+  },
+
+  onOpenMeal() {
+    const id = this.data.mealId;
+    if (!id) return;
+    if (this.fromOrders && !this.dirty) {
+      wx.navigateBack();
+      return;
+    }
+    this.viewingMeal = true;
+    wx.navigateTo({
+      url: `/pages/orders/index?mealId=${id}`,
+      fail: () => { this.viewingMeal = false; },
+    });
+  },
+
+  async onToggleDetach() {
+    if (!this.data.mealId || this.saving) return;
+    if (this.data.detachFromMeal) {
+      this.setData({ detachFromMeal: false, "form.date": this.originalDate });
+      return;
+    }
+    const ok = await ui.confirm({
+      title: "移出这顿？",
+      content: "保存后会保留为单独的做菜记录，可以改日期。如果这是最后一道菜，这顿和整桌照片也会删除。",
+      confirmText: "移出",
+    });
+    if (!ok) return;
+    this.setData({ detachFromMeal: true });
+    this.markDirty();
   },
 
   // ---------- 保存 / 删除 ----------
@@ -201,18 +247,19 @@ Page({
     let count = 0;
     try {
       const cookedAt = this.data.isEdit && f.date === this.originalDate ? this.originalCookedAt : dateToTime(f.date);
-      // 整桌照片、这顿的心得没动，记录自己还是空的（照片是这一顿的，删记录时不能删掉它）
-      const photo = f.photo === this.data.mealPhoto ? "" : f.photo;
-      const note = this.mealNote && f.note === this.mealNote ? "" : f.note;
       const log = await logService.saveLog(
-        { _id: f._id, dishId: f.dishId, cookedAt, photo, rating: f.rating, note, cook: f.cook },
+        { _id: f._id, dishId: f.dishId, cookedAt, photo: f.photo, rating: f.rating, note: f.note, cook: f.cook },
         {
           useAsCover: this.data.showCoverOption && this.data.useAsCover,
-          removeFromPlan: this.data.showPlanOption && this.data.removeFromPlan,
+          removeFromPlan: !this.solo && this.data.showPlanOption && this.data.removeFromPlan,
+          detachFromMeal: this.data.detachFromMeal,
         }
       );
-      const dish = await dishService.getDish(log.dishId);
-      count = dish ? dish.cookCount : 0;
+      if (this.solo) cookSession.clearSolo(log.dishId);
+      if (!this.data.isEdit) {
+        const dish = await dishService.getDish(log.dishId).catch(() => null);
+        count = dish ? dish.cookCount : 0;
+      }
       wx.hideLoading();
     } catch (err) {
       wx.hideLoading();
@@ -220,23 +267,30 @@ Page({
       ui.alert("保存失败", ui.errorText(err));
       return;
     }
-    const message = this.data.isEdit ? "已保存" : count ? `打卡成功！做过 ${count} 次了` : "打卡成功！";
+    let message = this.data.isEdit ? "已保存" : count ? `打卡成功！做过 ${count} 次了` : "打卡成功！";
+    if (this.data.detachFromMeal) message = "已保存为单独记录";
     this.leave(() => wx.navigateBack({ success: () => ui.toast(message) }));
   },
 
   async onDelete() {
+    if (this.saving) return;
+    const effects = ["这条做菜记录会删除。"];
+    if (this.hasOwnPhoto) effects.push("这道菜在本条记录里的成品照也会删除。");
+    if (this.data.mealId) effects.push("这道菜会从这顿移除。如果是最后一道菜，这顿和整桌照片也会删除。");
     const ok = await ui.confirm({
       title: "删除这条记录？",
-      content: "这道菜的「做过几次」会减 1，照片也会一起删掉。",
+      content: effects.join(""),
       confirmText: "删除",
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || this.saving) return;
+    this.saving = true;
     wx.showLoading({ title: "删除中", mask: true });
     try {
       await logService.removeLog(this.data.form._id);
     } catch (err) {
       wx.hideLoading();
+      this.saving = false;
       ui.alert("删除失败", ui.errorText(err));
       return;
     }

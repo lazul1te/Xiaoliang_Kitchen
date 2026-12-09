@@ -336,7 +336,9 @@ Page({
   },
 
   async onClearCart() {
-    const ordered = !!planService.getOrder();
+    const plan = planService.getPlan();
+    const bookId = bookService.currentId();
+    const ordered = !!plan.order;
     const ok = await ui.confirm({
       title: "清空菜篮？",
       content: `点的菜都拿掉${ordered ? "，点菜单也撤掉" : ""}，买菜清单的勾选也清掉。${bookService.isShared() ? "这本里大家的都会清空。" : ""}库存不受影响。`,
@@ -344,7 +346,13 @@ Page({
       danger: true,
     });
     if (!ok) return;
-    this.applyBasket(planService.clear());
+    try {
+      this.applyBasket(await planService.clear(plan, bookId));
+    } catch (err) {
+      await planService.sync().catch(() => {});
+      this.applyBasket(planService.getBasket());
+      await ui.alert("没清空", ui.errorText(err));
+    }
   },
 
   applyBasket(basket) {

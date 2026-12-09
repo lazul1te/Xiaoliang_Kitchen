@@ -118,24 +118,50 @@ function createSharedDoc({ id, cacheKey, label, normalize, onChange }) {
 
   // 改内容：mutate(value) 先改手机上的；buildUpdate(_) 返回要写到云上的字段（只写改了的那几个）。
   // 写到改的时候正在用的那本（排队期间换了本本也不会写错）
-  function write(mutate, buildUpdate) {
+  function change(mutate, request, confirmed = false) {
     mutate(load());
     writes += 1;
     changed();
     const bookId = loadedFor;
-    const done = queue.then(async () => {
-      const data = Object.assign(buildUpdate(db.command()), { updatedAt: Date.now() }); // 带上时间，保证每次都真的改到了
-      const res = await db.collection(COLLECTION, bookId).doc(id).update({ data });
-      if (res.stats && res.stats.updated === 0) throw cloud.notWritten();
+    const baseVersion = version;
+    const done = queue.then(() => request(bookId)).then((res) => {
+      if (res.plan && !accept(res.plan, bookId, baseVersion) && bookId === book.currentId()) sync().catch(() => {});
+      return res;
     });
     queue = done.catch((err) => {
-      reportError(label, err);
-      sync().catch(() => {}); // 以云上的为准
+      if (!confirmed) reportError(label, err);
+      if (bookId === book.currentId()) sync().catch(() => {});
     });
-    return queue;
+    return confirmed ? done : queue;
   }
 
-  return { current, sync, whenFresh, syncIfStale, write, getVersion: () => version };
+  function write(mutate, buildUpdate, confirmed = false) {
+    return change(mutate, async (bookId) => {
+      const data = Object.assign(buildUpdate(db.command()), { updatedAt: Date.now() });
+      const res = await db.collection(COLLECTION, bookId).doc(id).update({ data });
+      if (res.stats && res.stats.updated === 0) throw cloud.notWritten();
+      return res;
+    }, confirmed);
+  }
+
+  // 云端确认了整条记录时，避免旧的同步结果盖回来，也避免覆盖这期间的新改动。
+  function accept(snapshot, bookId, baseVersion) {
+    if (bookId !== book.currentId() || baseVersion !== version) return false;
+    writes += 1;
+    value = normalize(snapshot);
+    loadedFor = bookId;
+    fresh = started = true;
+    lastSyncAt = Date.now();
+    changed();
+    return true;
+  }
+
+  return {
+    current, sync, whenFresh, syncIfStale, write, accept, change,
+    writeConfirmed: (mutate, buildUpdate) => write(mutate, buildUpdate, true),
+    flushWrites: () => queue,
+    getVersion: () => version,
+  };
 }
 
 module.exports = { createSharedDoc };

@@ -71,7 +71,7 @@ function apply(res) {
 function lost(id) {
   if (!id) return;
   if (info.books.some((b) => b._id === id)) {
-    info.books = info.books.filter((b) => b._id !== id);
+    info = Object.assign({}, info, { books: info.books.filter((b) => b._id !== id) });
     save();
   }
   if (id !== currentId) return;
@@ -150,12 +150,20 @@ function refresh() {
   if (refreshing) return refreshing;
   const before = JSON.stringify(info);
   const startedAt = Date.now();
+  let snapshot;
   refreshing = ready()
-    .then(() => (lastRefreshAt >= startedAt ? null : api.call("books", {}))) // 刚打开小程序时已经一起拿到了
+    .then(() => {
+      if (lastRefreshAt >= startedAt) return null; // 刚打开小程序时已经一起拿到了
+      snapshot = info;
+      return api.call("books", {});
+    })
     .then(
       (res) => {
         refreshing = null;
-        if (res) apply(res);
+        if (res) {
+          if (snapshot === info) apply(res);
+          else (res.notices || []).forEach(addNotice);
+        }
         checkCurrent();
         return JSON.stringify(info) !== before;
       },
@@ -354,11 +362,21 @@ const newCode = (bookId) => act("newCode", { bookId });
 const removeMember = (bookId, memberId) => act("removeMember", { bookId, memberId });
 const setDefault = (bookId) => act("setDefault", { bookId });
 
-// 退出一本（最后一个人退出，这本就删掉了）。退出的是正在用的那本，回到个人本本
-async function leave(bookId) {
-  const res = await api.call("leaveBook", { bookId });
-  if (bookId === currentId) setCurrent(res.me.personalBookId);
+// 删除需要明确的意图和确认时的本本版本。云端完成退出后才切回个人本本并清缓存。
+async function leave(bookId, intent = "leave", revision) {
+  let res;
+  try {
+    res = await api.call("exitBook", { bookId, intent, revision });
+    if (!res || typeof res.deleted !== "boolean") throw new Error("云端没返回这本的操作结果，稍后再查看");
+  } catch (err) {
+    if (intent === "delete" || ["DELETE_REQUIRED", "BOOK_CHANGED"].includes(err.code)) {
+      await act("books", {}).catch(() => {});
+    }
+    throw err;
+  }
   apply(res);
+  if (bookId === currentId) setCurrent(res.me.personalBookId);
+  checkCurrent();
   Object.keys(cacheBases).forEach((base) => storage.remove(cacheKey(base, bookId)));
   return res;
 }

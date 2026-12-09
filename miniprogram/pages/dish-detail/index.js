@@ -127,6 +127,10 @@ Page({
 
   // ---------- 做菜记录 ----------
 
+  onCookSolo() {
+    wx.navigateTo({ url: `/pages/cook/index?solo=${encodeURIComponent(this.dishId)}` });
+  },
+
   onAddLog() {
     wx.navigateTo({ url: `/pages/log-edit/index?dishId=${this.dishId}` });
   },

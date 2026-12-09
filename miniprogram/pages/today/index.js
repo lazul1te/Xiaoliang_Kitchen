@@ -46,19 +46,50 @@ Page({
     shopping: null, // 买菜清单 { buy, unknown, stocked, extras, total, done }
     shared: false, // 正在用的是家庭本本（说法用「家人」，个人本本里不说）
     showShopping: false, // 下单前买菜清单先收起来
+    onlyUnbought: false,
     showStocked: false, // 「家里有的」展开没有
     broken: {}, // 加载失败的照片 { 照片地址: true }，显示占位图
     stampIn: false, // 刚下的单：「已下单」的章盖下来（动画）
   },
 
-  onLoad(options) {
-    // 点家人发来的点菜单卡片打开：切到发卡片的那本（你也在那本里的话）
-    if (options && options.book) bookService.openShared(options.book).then(() => this.refresh());
+  onLoad(options = {}) {
+    if (options.book) {
+      this.openingShare = this.openSharedOrder(options).finally(() => { this.openingShare = null; });
+      return this.openingShare;
+    }
+  },
+
+  async openSharedOrder({ book, orderId }) {
+    try {
+      await bookService.openShared(book);
+      if (bookService.currentId() !== book && orderId) {
+        await bookService.refresh();
+        await bookService.openShared(book);
+      }
+      if (orderId && bookService.currentId() === book) {
+        await planService.sync();
+        const order = planService.getOrder();
+        if (!order || order.id !== orderId) {
+          const result = await planService.orderStatus(book, orderId);
+          if (result.status === "served") {
+            wx.navigateTo({ url: `/pages/orders/index?mealId=${encodeURIComponent(result.mealId)}` });
+          } else if (result.status === "gone") {
+            await ui.alert("这张点菜单已结束", "它已经撤掉了，或者相关记录已删除。");
+          }
+        }
+      } else if (orderId) {
+        await ui.alert("打不开点菜单", "加入这本小本本后就能看到了。");
+      }
+    } catch (err) {
+      await ui.alert("没打开点菜单", ui.errorText(err));
+    }
+    return this.refresh();
   },
 
   onShow() {
     planService.updateBadge();
     bookService.updateDot();
+    if (this.openingShare) return this.openingShare;
     this.refresh();
     // 家人可能刚点了菜、下了单、勾了清单、改了库存，隔一会儿回来就去云上看看
     dishService.refreshIfStale().then((changed) => {
@@ -87,12 +118,15 @@ Page({
     const plan = planService.getPlan();
     // 按菜单里的顺序排；已经被删掉的菜不显示
     const planned = dishes.filter((d) => plan.items[d._id]).map((dish) => ({ dish, qty: plan.items[dish._id] }));
-    const shopping = buildShoppingList(planned, plan.checked, plan.extras, pantryService.getItems());
+    const shopping = buildShoppingList(planned, plan.checked, plan.extras, pantryService.getItems(), plan.shoppingOverrides);
+    planService.rememberCheckedAmounts(shopping.buy.concat(shopping.unknown, shopping.stocked));
     const stage = plan.order && planned.length ? "ordered" : planned.length || shopping.extras.length ? "picking" : "empty";
     // 点菜单没了（撤单了、开饭了、家人在别的手机上撤了）：一起做的进度也用不上了
-    if (stage !== "ordered" && cookSession.load()) cookSession.clear();
+    if (stage !== "ordered") cookSession.clear();
+    this.order = plan.order;
+    this.orderBookId = bookService.currentId();
     const ticket = stage === "ordered" ? ticketOf(plan.order, planned) : null;
-    const fresh = !!ticket && planService.takeFreshOrder(plan.order.no);
+    const fresh = !!ticket && planService.takeFreshOrder(plan.order.id);
     const overdue = ticket && ticket.date < dateValue(Date.now()) ? `${ticket.dateText.split(" ")[0]}的${ticket.meal}做了吗？` : "";
     this.setData({
       stage,
@@ -101,7 +135,7 @@ Page({
       slowText: slowestText(planned),
       ticket,
       overdue,
-      cooking: stage === "ordered" ? cookSession.progress(plan.items) : null,
+      cooking: stage === "ordered" ? cookSession.progress(plan.items, plan.order) : null,
       shopping,
       shared: bookService.isShared(),
     });
@@ -135,6 +169,9 @@ Page({
 
   // 点菜单上的日子过了，没做：撤单。点的菜还在菜篮里，编号不占
   async onCancelOrder() {
+    const order = this.order;
+    const bookId = this.orderBookId;
+    if (!order) return;
     const ok = await ui.confirm({
       title: "撤掉这张点菜单？",
       content: `点的菜还在菜篮里，改好了可以再下单，编号还是这个。${this.data.cooking ? "一起做的进度会清掉。" : ""}`,
@@ -142,8 +179,13 @@ Page({
       danger: true,
     });
     if (!ok) return;
-    planService.cancelOrder();
-    cookSession.clear();
+    try {
+      await planService.cancelOrder(order, bookId);
+      cookSession.clear(order, bookId);
+    } catch (err) {
+      await ui.alert("没撤成", ui.errorText(err));
+      await planService.sync().catch(() => {});
+    }
     return this.refresh();
   },
 
@@ -167,18 +209,18 @@ Page({
       confirmText: "不做了",
     });
     if (!ok) return;
-    cookSession.clear();
+    cookSession.clear(this.order, this.orderBookId);
     return this.refresh();
   },
 
   // 做好了：去开饭页，一次把这顿的菜都记下来
   onFinishMeal() {
-    wx.navigateTo({ url: "/pages/meal/index" });
+    if (this.order) wx.navigateTo({ url: `/pages/meal/index?orderId=${encodeURIComponent(this.order.id)}` });
   },
 
   // 忘了开饭：按点菜单上那天记
   onOverdueDone() {
-    wx.navigateTo({ url: `/pages/meal/index?date=${this.data.ticket.date}` });
+    if (this.order) wx.navigateTo({ url: `/pages/meal/index?date=${this.data.ticket.date}&orderId=${encodeURIComponent(this.order.id)}` });
   },
 
   // 小票、卡片要画的内容
@@ -228,7 +270,7 @@ Page({
     const ticket = this.data.ticket;
     const book = `?book=${bookService.currentId()}`; // 对方点开时切到这本
     if (!ticket) return { title: "拿手菜小本本：今天吃什么", path: `/pages/menu/index${book}` };
-    const share = { title: shareTitle(ticket), path: `/pages/today/index${book}` };
+    const share = { title: shareTitle(ticket), path: `/pages/today/index${book}&orderId=${encodeURIComponent(ticket.id)}` };
     if (this.cardImage) return Object.assign({ imageUrl: this.cardImage }, share);
     // 封面还没画好：先用默认的，画好了换上（微信最多等 3 秒）
     return Object.assign({}, share, {
@@ -245,7 +287,10 @@ Page({
   // 买到了 / 没买到：先在原地打勾、划掉（「已买」跟着变），停一下再重新排，买到的沉到下面
   onToggleItem(e) {
     const key = e.currentTarget.dataset.key;
-    planService.toggleChecked(key);
+    const { buy, unknown, extras } = this.data.shopping;
+    const item = buy.concat(unknown, extras).find((row) => row.key === key);
+    if (!item) return;
+    planService.toggleChecked(key, item.checked ? null : item.checkValue);
     this.markRow(key);
     clearTimeout(this.sinkTimer); // 连着勾几样：最后一下停够了再一起排
     return new Promise((resolve) => {
@@ -261,10 +306,24 @@ Page({
         if (item.key !== key) return;
         patch[`shopping.${group}[${i}].checked`] = !item.checked;
         patch[`shopping.${group}[${i}].pop`] = !item.checked; // 勾上的那一下，勾弹一下
+        patch[`shopping.${group}[${i}].boughtText`] = item.checked ? "" : item.amountText;
+        patch[`shopping.${group}[${i}].remainingText`] = item.checked ? item.amountText : "";
+        if (group === "buy" || group === "unknown") {
+          patch[`shopping.hasUnbought.${group}`] = item.checked || shopping[group].some((row) => row.key !== key && !row.checked);
+        }
         patch["shopping.done"] = shopping.done + (item.checked ? -1 : 1);
       });
     });
     this.setData(patch);
+  },
+
+  onToggleUnbought() {
+    this.setData({ onlyUnbought: !this.data.onlyUnbought });
+  },
+
+  onBuyAnyway(e) {
+    planService.toggleShoppingOverride(e.currentTarget.dataset.key);
+    return this.refresh();
   },
 
   // 家里有：加进库存（用完了的就标回「有」），以后不再提醒
@@ -309,7 +368,7 @@ Page({
   // 复制没买的东西，发到微信里给对方或者自己看
   onCopyList() {
     const { shopping, items } = this.data;
-    const line = (i) => `· ${i.name}${i.amountText ? " " + i.amountText : ""}`;
+    const line = (i) => `· ${i.name}${i.remainingText ? " " + i.remainingText : ""}`;
     const groups = [
       ["", shopping.buy.filter((i) => !i.checked)],
       ["调料（家里有没有看一眼）", shopping.unknown.filter((i) => !i.checked)],

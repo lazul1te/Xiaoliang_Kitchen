@@ -7,6 +7,7 @@ const planService = require("../../services/plan");
 const pantryService = require("../../services/pantry");
 const wishService = require("../../services/wish");
 const mealService = require("../../services/meal");
+const logService = require("../../services/log");
 const diagnose = require("../../services/diagnose");
 const ui = require("../../utils/ui");
 
@@ -65,22 +66,24 @@ Page({
     this.renderBook();
     let dishes;
     let meals;
+    let logs;
     try {
-      [dishes, meals] = await Promise.all([dishService.listDishes(), mealService.listMeals()]);
+      [dishes, meals, logs] = await Promise.all([dishService.listDishes(), mealService.listMeals(), logService.listLogs()]);
     } catch (err) {
       return; // 读不到就先显示 0，菜单页会提示具体原因
     }
+    const recordedMeals = new Set(logs.filter((l) => l.dishId && l.mealId).map((l) => l.mealId));
     this.setData({
       stats: {
         total: dishes.length,
         mastered: dishes.filter((d) => d.status === "mastered").length,
-        cooked: dishes.reduce((sum, d) => sum + (d.cookCount || 0), 0),
+        cooked: logs.length,
       },
       sampleCount: dishes.filter((d) => d.sample).length,
       wishCount: wishService.list().length,
       outCount: pantryService.list().outOfStock.length,
       stockCount: pantryService.list().inStock.length,
-      orderCount: meals.filter((m) => m.no > 0).length,
+      orderCount: meals.filter((m) => m.no > 0 && recordedMeals.has(m._id)).length,
     });
   },
 

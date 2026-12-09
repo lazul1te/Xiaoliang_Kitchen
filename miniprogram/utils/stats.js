@@ -1,5 +1,5 @@
 // 做饭总结（pages/stats）：按「一个月 / 一年 / 全部」统计做菜记录。都是纯函数。
-// 「下厨几次」跟「我的」页一样按记录算：一道菜做一次算一次（开饭时一起做了 3 道就是 3 次）。
+// 记录数与「我的」、日历口径一致：做菜记录每条计一次，菜谱删掉以后仍计入历史。
 // range：{ kind: "month" | "year" | "all", year, month }，month 是 0～11（按年、全部时也记着，切回按月时用）
 const { dateValue } = require("./log");
 
@@ -57,11 +57,11 @@ function agoText(days) {
 
 // 统计 range 里的做菜记录。logs：做菜记录（normalizeLog 过的）；dishes：现在的菜（显示现在的名字，删掉的菜标 gone，点不进去）；
 // now：现在的时间戳。返回：
-//   title 「2026年10月」，count 次下厨，dishCount 道不同的菜，days 天在做饭，
+//   title 「2026年10月」，count 条做菜记录，dishCount 道不同的菜，days 天在做饭，
 //   top 最常做的 [{ dishId, name, gone, count, pct }]（pct 是条的长短，最多的那道 100），
 //   cooks 谁掌勺 [{ name, count, pct, color }]（写了名字的才算），best 打分最高 [{ dishId, name, gone, stars, avgText, rated }]，
 //   firstTimes 这段时间第一次做的菜 [{ dishId, name, gone }]（看全部时不算），
-//   chart 每个月下厨几次 [{ key, label, count, pct, current }]（按年是这一年，全部是最近 12 个月；按月不用，日历上有），
+//   chart 每月做菜记录 [{ key, label, count, pct, current }]（按年是这一年，全部是最近 12 个月；按月不用，日历上有），
 //   stale 好久没做的菜 [{ dishId, name, days, text }]（只在看全部时）
 function summarize(logs, dishes, range, now) {
   const [start, end] = spanOf(range);
@@ -132,7 +132,7 @@ function summarize(logs, dishes, range, now) {
           .sort((a, b) => firstAt[a.dishId] - firstAt[b.dishId])
           .map(brief);
 
-  // 每个月下厨几次
+  // 每月做菜记录
   let chart = [];
   if (range.kind !== "month") {
     const nowDate = new Date(now);

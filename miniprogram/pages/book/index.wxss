@@ -196,6 +196,15 @@
   text-align: center;
 }
 
+.delete-backup {
+  margin-top: 24rpx;
+}
+
+.delete-confirm {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
 .new-btn {
   margin-top: 24rpx;
 }
