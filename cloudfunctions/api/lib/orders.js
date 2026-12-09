@@ -1,6 +1,6 @@
 // 同一本只有一张进行中的点菜单。下单、改单和开饭都以云上的菜篮为准。
 const {
-  db, _, fail, hash, randomId, writing, isCollectionMissing, findOne, scopeOf, belongs, planId, present, memberBook,
+  db, _, fail, hash, randomId, writing, isCollectionMissing, findOne, countOf, scopeOf, belongs, planId, present, memberBook, runBookWrite,
 } = require("./common");
 const { bookOf } = require("./photos");
 
@@ -181,7 +181,10 @@ async function orderStatus(ctx, { bookId, orderId }) {
   const order = orderOf(plan && plan.order);
   if (order && order.id === orderId) return { status: "active" };
   const meal = await findOne("meals", mealIdOf(bookId, orderId));
-  return belongs(book, meal) ? { status: "served", mealId: meal._id } : { status: "gone" };
+  if (belongs(book, meal) && await countOf("cook_logs", _.and([scopeOf(book), { mealId: meal._id }]))) {
+    return { status: "served", mealId: meal._id };
+  }
+  return { status: "gone" };
 }
 
 function selectedDishes(value) {
@@ -196,12 +199,105 @@ function selectedDishes(value) {
   });
 }
 
+// 云函数部署时只包含 api 目录。食材键和用量规则须与 miniprogram/utils/shopping.js 同步。
+const OPTIONAL_NOTE = /^(?:可选|可不放|可不加|可省略|备用)$/;
+const PREP_NOTE = /^(?:洗净|沥干|擦干|焯水|解冻|切(?:成)?(?:薄片|厚片|片|丝|条|段|小块|块|小丁|丁|末|碎)|剁碎|拍碎)(?:备用)?$/;
+const ingredientText = (value) => (value == null ? "" : String(value).trim());
+
+function shoppingKey(name) {
+  let depth = 0;
+  const normalized = name.replace(/\(/g, "（").replace(/\)/g, "）")
+    .replace(/(\s*)（([^（）]*)）|[（）]|\s+/g, (match, spaces, note) => {
+      if (note !== undefined) {
+        if (depth > 0) return match;
+        const qualifier = note.split(/[，,、；;]/).map((part) => part.trim())
+          .filter((part) => part && !OPTIONAL_NOTE.test(part) && !PREP_NOTE.test(part)).join("，");
+        return qualifier ? `（${qualifier}）` : spaces;
+      }
+      if (match === "（") depth += 1;
+      if (match === "）") depth = Math.max(0, depth - 1);
+      return match;
+    }).trim();
+  let hash = 5381;
+  for (let i = 0; i < normalized.length; i++) hash = ((hash << 5) + hash + normalized.charCodeAt(i)) | 0;
+  const prefix = /[（）]/.test(normalized) ? "i0" : "i";
+  return prefix + (hash >>> 0).toString(36);
+}
+
+function ingredientAmount(value) {
+  if (/^\d+(\.\d+)?$/.test(value)) return parseFloat(value);
+  const parts = /^(\d+)\/(\d+)$/.exec(value);
+  return parts && Number(parts[2]) > 0 ? Number(parts[1]) / Number(parts[2]) : null;
+}
+
+function ingredientUsage(recipes, portions) {
+  const usage = new Map();
+  for (const recipe of recipes) {
+    const ingredients = Array.isArray(recipe.ingredients) ? recipe.ingredients : [];
+    for (const ingredient of ingredients) {
+      const name = ingredientText(ingredient && ingredient.name);
+      if (!name) continue;
+      const key = shoppingKey(name);
+      if (!usage.has(key)) usage.set(key, { amounts: new Map(), texts: new Set() });
+      const { amounts, texts } = usage.get(key);
+      const unit = ingredientText(ingredient.unit);
+      const amount = ingredientText(ingredient.amount);
+      const number = ingredientAmount(amount);
+      const sum = number === null ? null : (amounts.get(unit) || 0) + number * portions[recipe._id];
+      if (Number.isFinite(sum)) amounts.set(unit, sum);
+      else if (amount || unit) texts.add(`${amount}${unit}`);
+    }
+  }
+  return usage;
+}
+
+async function deductPurchases(transaction, book, checked, recipes, dishes, remainingItems) {
+  const portions = Object.fromEntries(dishes.map(({ dishId, qty }) => [dishId, qty]));
+  const used = [...ingredientUsage(recipes, portions)].filter(([key]) => checked[key]);
+  if (!used.length) return null;
+  let remaining;
+  if (used.some(([key]) => checked[key] === true)) {
+    // 旧勾选按整行买齐展示。把剩余需求存为明确用量，之后加菜仍能显示差额。
+    const known = new Map(recipes.map((recipe) => [recipe._id, recipe]));
+    const rows = await Promise.all(Object.keys(remainingItems).map(async (id) => (
+      known.get(id) || (await transaction.collection("dishes").doc(id).get()).data
+    )));
+    remaining = ingredientUsage(rows.filter((row) => belongs(book, row)), remainingItems);
+  }
+  const next = Object.assign({}, checked);
+  for (const [key, consumed] of used) {
+    const saved = checked[key];
+    let amounts;
+    let texts;
+    if (saved === true) {
+      const need = remaining.get(key);
+      amounts = need ? Array.from(need.amounts, ([unit, amount]) => ({ unit, amount })) : [];
+      texts = need ? [...need.texts] : [];
+    } else {
+      if (!Array.isArray(saved.amounts) || !Array.isArray(saved.texts)) continue;
+      amounts = saved.amounts.flatMap((line) => {
+        if (!line || typeof line.unit !== "string" || !Number.isFinite(line.amount) || line.amount < 0) return [];
+        const usedAmount = consumed.amounts.get(line.unit) || 0;
+        if (!usedAmount) return [line];
+        const amount = line.amount - usedAmount;
+        return amount > line.amount * Number.EPSILON * 4 ? [{ unit: line.unit, amount }] : [];
+      });
+      texts = saved.texts;
+    }
+    // 文本用量只记录是否买过，做过使用同一文本用量的菜后重新确认。
+    texts = texts.filter((value) => !consumed.texts.has(value));
+    if (amounts.length || texts.length) next[key] = { amounts, texts };
+    else delete next[key];
+  }
+  return next;
+}
+
 async function finishOrder(ctx, { bookId, orderId, revision, input, expectedItems, acceptChanges }) {
   const book = await memberBook(ctx, bookId);
   if (!validId(orderId)) throw fail("BAD_INPUT", "没有这张点菜单");
   const mealId = mealIdOf(bookId, orderId);
   await Promise.all(["meals", "cook_logs"].map((name) => writing(name, () => db.collection(name).limit(1).get())));
-  return db.runTransaction(async (transaction) => {
+  return runBookWrite(ctx, bookId, async (transaction) => {
     const ref = currentRef(transaction, book);
     const mealRef = transaction.collection("meals").doc(mealId);
     const plan = (await ref.get()).data || {};
@@ -228,6 +324,13 @@ async function finishOrder(ctx, { bookId, orderId, revision, input, expectedItem
     if (!Number.isFinite(cookedAt) || cookedAt <= 0) throw fail("BAD_INPUT", "请选择有效的日期");
     const photo = bookOf(details.photo) === bookId ? details.photo : "";
     const photoThumb = photo && bookOf(details.photoThumb) === bookId ? details.photoThumb : "";
+    dishes.forEach(({ dishId, qty }) => {
+      items[dishId] -= qty;
+      if (!items[dishId]) delete items[dishId];
+    });
+    const empty = !Object.keys(items).length;
+    const checked = record(plan.checked);
+    const remainingChecked = empty ? null : await deductPurchases(transaction, book, checked, recipes, dishes, items);
     const meal = {
       bookId, no: order.no, date, meal: MEALS.includes(details.meal) ? details.meal : order.meal,
       items: dishes.map(({ dishId, qty }, i) => ({ dishId, qty, dishName: recipes[i].name })),
@@ -245,18 +348,17 @@ async function finishOrder(ctx, { bookId, orderId, revision, input, expectedItem
     const failedLog = logWrites.find((result) => result.status === "rejected");
     if (failedLog) throw failedLog.reason;
     await mealRef.set({ data: meal });
-    dishes.forEach(({ dishId, qty }) => {
-      items[dishId] -= qty;
-      if (!items[dishId]) delete items[dishId];
-    });
     const last = Math.max(qtyOf(plan.lastMealNo), Number(order.no));
     const next = Object.assign({}, plan, { items, order: null, shoppingOverrides: {}, lastMealNo: last });
     const patch = { items: _.set(items), order: _.remove(), shoppingOverrides: _.set({}), lastMealNo: last, updatedAt: now };
-    if (!Object.keys(items).length) {
+    if (empty) {
       next.checked = {};
-      next.extras = Object.fromEntries(Object.entries(record(plan.extras)).filter(([key]) => !record(plan.checked)[key]));
+      next.extras = Object.fromEntries(Object.entries(record(plan.extras)).filter(([key]) => !checked[key]));
       patch.checked = _.set(next.checked);
       patch.extras = _.set(next.extras);
+    } else if (remainingChecked) {
+      next.checked = remainingChecked;
+      patch.checked = _.set(remainingChecked);
     }
     await ref.update({ data: patch });
     return { meal: Object.assign({ _id: mealId }, present(meal)), logs: savedLogs, plan: present(next), repeated: false };
@@ -270,7 +372,7 @@ async function restorePlan(ctx, { bookId, backup }) {
   const oldOrder = orderOf(stored.order);
   const now = Date.now();
   const last = oldOrder ? await lastMealNo(book) : 0;
-  return writing("plans", () => db.runTransaction(async (transaction) => {
+  return writing("plans", () => runBookWrite(ctx, bookId, async (transaction) => {
     const ref = currentRef(transaction, book);
     const plan = (await ref.get()).data || {};
     if (orderOf(plan.order) || [plan.items, plan.checked, plan.extras].some((value) => Object.keys(record(value)).length)) {

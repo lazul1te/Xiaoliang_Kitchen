@@ -127,11 +127,7 @@ function present(doc) {
   return d;
 }
 
-// 读一本，并且确认你是这本的成员。同一次调用里读过的不再读
-async function memberBook(ctx, bookId) {
-  if (!bookId || typeof bookId !== "string") throw fail("BAD_INPUT", "没说是哪本小本本");
-  if (!ctx.bookTasks[bookId]) ctx.bookTasks[bookId] = findOne("books", bookId);
-  const book = await ctx.bookTasks[bookId];
+function activeBook(ctx, bookId, book) {
   if (!book || !book.members || !book.members[ctx.openid]) {
     const e = fail("NOT_MEMBER", "你已经不在这本小本本里了");
     e.bookId = bookId; // 是哪本（复制菜时可能是要复制过去的那本）
@@ -139,6 +135,38 @@ async function memberBook(ctx, bookId) {
   }
   if (book.deleting) throw fail("BOOK_DELETING", "这本正在删除，请在小本本设置里查看进度");
   return book;
+}
+
+// 读一本，并且确认你是这本的成员。同一次调用里读过的不再读
+async function memberBook(ctx, bookId) {
+  if (!bookId || typeof bookId !== "string") throw fail("BAD_INPUT", "没说是哪本小本本");
+  if (!ctx.bookTasks[bookId]) ctx.bookTasks[bookId] = findOne("books", bookId);
+  return activeBook(ctx, bookId, await ctx.bookTasks[bookId]);
+}
+
+async function runTransaction(task, busyMessage = "家人刚修改过这本的内容，请稍后再试") {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      return await db.runTransaction(task);
+    } catch (err) {
+      // wx-server-sdk 可能把文档写入阶段的冲突码包进 errMsg。
+      if (err.code !== "DATABASE_TRANSACTION_CONFLICT" && !/DATABASE_TRANSACTION_CONFLICT|transaction conflict|write\s*conflict/i.test(errorText(err))) throw err;
+      if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
+    }
+  }
+  throw fail("BUSY", busyMessage);
+}
+
+// 在写入事务里重新核对本本，并与删本、成员变动竞争同一条 books 记录。
+async function runBookWrite(ctx, bookId, task) {
+  return runTransaction(async (transaction) => {
+    const ref = transaction.collection("books").doc(bookId);
+    activeBook(ctx, bookId, (await ref.get()).data);
+    const value = await task(transaction);
+    const result = await ref.update({ data: { dataWrites: _.inc(1) } });
+    if (!result.stats.updated) throw fail("BOOK_CHANGED", "这本的信息刚有变化，请查看最新状态后重试");
+    return value;
+  });
 }
 
 // 你是成员的那几本：{ bookId: true }
@@ -197,6 +225,8 @@ module.exports = {
   planId,
   present,
   memberBook,
+  runTransaction,
+  runBookWrite,
   myBookIds,
   uniqueCode,
 };

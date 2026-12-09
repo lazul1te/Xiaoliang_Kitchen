@@ -1,5 +1,6 @@
 // 打卡：记一次做菜（成品照、哪天做的、好吃程度、心得、谁掌勺）。也用来修改、删除已有的记录
 const dishService = require("../../services/dish");
+const bookService = require("../../services/book");
 const logService = require("../../services/log");
 const planService = require("../../services/plan");
 const mealService = require("../../services/meal");
@@ -47,9 +48,11 @@ Page({
     let log = null;
     let logs = [];
     let meal = null;
+    let bookId;
     try {
       this.dishes = await dishService.listDishes();
       if (options.id) log = await logService.getLog(options.id);
+      bookId = bookService.currentId();
       logs = await logService.listLogs().catch(() => []);
       if (log && log.mealId) meal = (await mealService.listMeals()).find((m) => m._id === log.mealId) || null;
     } catch (err) {
@@ -68,6 +71,7 @@ Page({
     // 修改记录时日期没动，就保留原来的时间
     this.originalDate = form.date;
     this.originalCookedAt = log ? log.cookedAt : 0;
+    this.logEdit = log ? { bookId, log } : null;
     this.hasOwnPhoto = !!(log && (log.photo || log.photoThumb));
     wx.setNavigationBarTitle({ title: log ? "修改记录" : "打卡" });
     this.setData({
@@ -77,6 +81,7 @@ Page({
       mealId: meal ? meal._id : "",
       mealPhoto: meal ? meal.photo || meal.photoThumb : "",
       mealNote: meal ? meal.note : "",
+      detachFromMeal: false,
       today: dateValue(Date.now()),
       yesterday: dateValue(Date.now() - 24 * 3600 * 1000),
       cookNames: recentCooks(logs, logService.getCookName()),
@@ -253,6 +258,7 @@ Page({
           useAsCover: this.data.showCoverOption && this.data.useAsCover,
           removeFromPlan: !this.solo && this.data.showPlanOption && this.data.removeFromPlan,
           detachFromMeal: this.data.detachFromMeal,
+          editor: this.logEdit,
         }
       );
       if (this.solo) cookSession.clearSolo(log.dishId);
@@ -264,7 +270,8 @@ Page({
     } catch (err) {
       wx.hideLoading();
       this.saving = false;
-      ui.alert("保存失败", ui.errorText(err));
+      const uncertain = this.logEdit && ["NETWORK", "TIMEOUT", "SERVER"].includes(err.code);
+      ui.alert(uncertain ? "暂未确认保存" : "保存失败", uncertain ? `${ui.errorText(err)}。可以在这页再试一次。` : ui.errorText(err));
       return;
     }
     let message = this.data.isEdit ? "已保存" : count ? `打卡成功！做过 ${count} 次了` : "打卡成功！";
@@ -287,11 +294,12 @@ Page({
     this.saving = true;
     wx.showLoading({ title: "删除中", mask: true });
     try {
-      await logService.removeLog(this.data.form._id);
+      await logService.removeLog(this.data.form._id, this.logEdit);
     } catch (err) {
       wx.hideLoading();
       this.saving = false;
-      ui.alert("删除失败", ui.errorText(err));
+      const uncertain = ["NETWORK", "TIMEOUT", "SERVER"].includes(err.code);
+      ui.alert(uncertain ? "暂未确认删除" : "删除失败", uncertain ? `${ui.errorText(err)}。可以在这页再试一次。` : ui.errorText(err));
       return;
     }
     wx.hideLoading();

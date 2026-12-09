@@ -44,6 +44,9 @@ function get(key) {
 
 // 保存（新增或修改）。新选的照片还在手机上，先传到云存储
 async function save(input, { bookId } = {}) {
+  if (!book.currentId()) await book.ready();
+  const targetId = bookId || book.currentId();
+  if (book.currentId() !== targetId) throw new Error("正在用的小本本变了");
   const old = input.key ? get(input.key) : null;
   const key = old ? old.key : `w${newId()}`;
   const wish = {
@@ -57,13 +60,12 @@ async function save(input, { bookId } = {}) {
   let files;
   try {
     if (wish.photo && !imageService.isCloudFile(wish.photo)) {
-      files = await imageService.uploadCover(wish.photo, "wishes");
+      files = await imageService.uploadCover(wish.photo, "wishes", targetId);
       wish.photo = files.cover;
       wish.photoThumb = files.thumb;
     }
-    if (bookId && book.currentId() !== bookId) throw new Error("正在用的小本本变了");
-    const write = bookId ? doc.writeConfirmed : doc.write;
-    await write(
+    if (book.currentId() !== targetId) throw new Error("正在用的小本本变了");
+    await doc.writeConfirmed(
       (p) => {
         p.items[key] = wish;
       },
@@ -71,26 +73,28 @@ async function save(input, { bookId } = {}) {
     );
   } catch (err) {
     const error = cloud.explain(err);
-    if (bookId && files && error.code !== "NETWORK" && error.code !== "TIMEOUT") {
-      await imageService.remove([files.cover, files.thumb]);
+    if (files && !["NETWORK", "TIMEOUT", "SERVER"].includes(error.code)) {
+      await imageService.remove([files.cover, files.thumb], targetId);
     }
     throw err;
   }
-  if (old && old.photo && old.photo !== wish.photo) imageService.remove([old.photo, old.photoThumb]);
+  if (old && old.photo && old.photo !== wish.photo) imageService.remove([old.photo, old.photoThumb], targetId);
   return Object.assign({ key }, wish);
 }
 
 // 删掉。keepPhoto：照片已经给菜谱用了，就别删
 function remove(key, options = {}) {
+  const bookId = book.currentId();
   const old = get(key);
   if (!old) return;
-  doc.write(
+  return doc.write(
     (p) => {
       delete p.items[key];
     },
     (_) => ({ [`items.${key}`]: _.remove() })
-  );
-  if (!options.keepPhoto) imageService.remove([old.photo, old.photoThumb]);
+  ).then((saved) => {
+    if (saved && !options.keepPhoto) return imageService.remove([old.photo, old.photoThumb], bookId);
+  });
 }
 
 module.exports = {

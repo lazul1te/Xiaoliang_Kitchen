@@ -29,6 +29,26 @@ function parseKey(key) {
   return [key.slice(0, at), Number(key.slice(at + 1))];
 }
 
+// 文字和计时在两份菜谱里都唯一时，显示当前菜谱的步骤图。
+function stepImagesFor(savedSteps, currentSteps) {
+  const signature = ({ text, timer }) => JSON.stringify([text, timer]);
+  function uniqueSteps(steps) {
+    const bySignature = new Map();
+    steps.forEach((step) => {
+      const key = signature(step);
+      bySignature.set(key, bySignature.has(key) ? null : step);
+    });
+    return bySignature;
+  }
+  const saved = uniqueSteps(savedSteps);
+  const current = uniqueSteps(currentSteps);
+  return savedSteps.map((step) => {
+    const key = signature(step);
+    const match = saved.get(key) && current.get(key);
+    return match ? match.image : step.image;
+  });
+}
+
 const TIMER_ACTIONS = { idle: "开始计时", running: "暂停", paused: "继续", done: "再来一次" };
 
 Page({
@@ -61,11 +81,13 @@ Page({
   },
 
   async onLoad(options = {}) {
+    this.bookId = bookService.currentId();
     this.entries = {}; // 菜品id → { dish, qty }
+    this.stepImages = {}; // 菜品id → 步骤图，随当前菜谱显示，单独保留于页面
     this.ids = []; // 做哪几道，按先后
     this.timers = {}; // 「菜品id:第几步」→ { remaining, running, endAt }
     this.pos = {}; // 菜品id → 做到第几页
-    this.done = {}; // 菜品id → 做好了
+    this.done = {}; // 菜品id → 已做好的份数
     this.prepChecked = {}; // 原料key → 备好了
     this.soloId = options.solo || "";
     await this.loadBasket(options.dish);
@@ -80,8 +102,10 @@ Page({
       ui.alert("没读到菜谱", ui.errorText(err));
       return;
     }
-    this.bookId = bookService.currentId();
+    if (!this.bookId) this.bookId = bookService.currentId();
+    if (!this.checkBook()) return;
     if (!this.soloId) await planService.sync().catch(() => {});
+    if (!this.checkBook()) return;
     const plan = !this.soloId && planService.getPlan();
     this.order = plan && plan.order;
     if (!this.soloId && !this.order) {
@@ -96,28 +120,38 @@ Page({
         : { notFound: true, emptyText: "点菜单上没有菜", emptyDesc: "先去菜单点几道菜" });
       return;
     }
-    planned.forEach((p) => {
-      this.entries[p.dish._id] = p;
-    });
     const ids = planned.map((p) => p.dish._id);
     const session = this.soloId ? cookSession.loadSolo(this.soloId, this.bookId) : cookSession.load(this.order, this.bookId);
+    const changedRecipes = new Set();
+    planned.forEach(({ dish, qty }) => {
+      const { _id, name, duration, ingredients, steps, updatedAt } = dish;
+      const saved = session && session.entries[_id];
+      this.entries[_id] = saved || { dish: { _id, name, duration, ingredients, steps }, qty };
+      if (saved) this.stepImages[_id] = stepImagesFor(saved.dish.steps, steps);
+      // 旧进度没有菜谱快照。菜谱已被改过时，旧步骤和原料的下标可能已指向另一项。
+      if (session && !saved && updatedAt > session.startedAt) changedRecipes.add(_id);
+    });
     let tab = PREP;
     if (session) {
       // 上次的先后不变，后来加进菜篮的排在后面；已经不在菜篮里的菜不管了
       const has = (id) => !!this.entries[id];
+      const canResume = (id) => has(id) && !changedRecipes.has(id);
       this.ids = session.dishIds.filter(has).concat(ids.filter((id) => session.dishIds.indexOf(id) < 0));
-      Object.keys(session.pos).filter(has).forEach((id) => (this.pos[id] = session.pos[id]));
-      Object.keys(session.done).filter(has).forEach((id) => (this.done[id] = true));
+      Object.keys(session.pos).filter(canResume).forEach((id) => (this.pos[id] = session.pos[id]));
+      Object.keys(session.done).filter(has).forEach((id) => (this.done[id] = session.done[id]));
       Object.keys(session.prep).filter((k) => {
         const [id, i] = parseKey(k);
-        return has(id) && this.entries[id].dish.ingredients[i];
+        return canResume(id) && this.entries[id].dish.ingredients[i];
       }).forEach((k) => (this.prepChecked[k] = true));
       Object.keys(session.timers).filter((k) => {
         const [id, i] = parseKey(k);
-        const step = has(id) && this.entries[id].dish.steps[i];
+        const step = canResume(id) && this.entries[id].dish.steps[i];
         return step && step.timer;
       }).forEach((k) => (this.timers[k] = session.timers[k]));
-      this.startedAt = session.startedAt;
+      const resetProgress = Object.keys(session.pos).some((id) => session.pos[id] > 0 && changedRecipes.has(id))
+        || Object.keys(session.prep).concat(Object.keys(session.timers)).some((k) => changedRecipes.has(parseKey(k)[0]));
+      if (resetProgress) ui.toast("菜谱改过，旧的步骤进度和计时已重置");
+      this.startedAt = session.startedAt || Date.now();
       if (has(session.tab)) tab = session.tab;
     } else {
       this.ids = ids;
@@ -128,7 +162,7 @@ Page({
     const ordered = this.ids.map((id) => this.entries[id]);
     const timed = ordered.filter((p) => p.dish.duration > 0);
     this.prepKeys = [].concat(...prepGroups(ordered).map((g) => g.items.map((i) => i.key)));
-    wx.setNavigationBarTitle({ title: this.soloId ? planned[0].dish.name : `一起做 · ${this.ids.length} 道菜` });
+    wx.setNavigationBarTitle({ title: this.soloId ? this.entries[this.soloId].dish.name : `一起做 · ${this.ids.length} 道菜` });
     this.setData({
       solo: !!this.soloId,
       waits: waitSteps(ordered),
@@ -137,28 +171,44 @@ Page({
     });
     if (tab === PREP) this.showPrep();
     else this.showDish(tab);
+    this.persist();
     // 离开期间到点的计时，马上提醒
     this.tick();
     if (this.hasRunning()) this.startTicking();
   },
 
   onShow() {
+    if (!this.checkBook()) return;
     wx.setKeepScreenOn({ keepScreenOn: true, fail() {} });
-    if (this.order && this.bookId === bookService.currentId()) {
-      planService.syncIfStale(0).then(() => {
-        const active = planService.getOrder();
-        if (!active || active.id !== this.order.id) {
-          this.stopTicking();
-          this.guardLeave(false);
-          this.setData({ notFound: true, emptyText: "这张点菜单已结束", emptyDesc: "回点菜单看看现在进行到哪了" });
-        }
-      }).catch(() => {});
+    if (this.order) {
+      if (!this.checkActiveOrder()) return;
+      planService.syncIfStale(0).then(() => this.checkActiveOrder()).catch(() => {});
     }
     // 切到后台再回来：按结束时间补算一下，期间到点的计时会马上响
-    if (this.hasRunning()) {
-      this.tick();
-      this.startTicking();
-    }
+    if (this.hasRunning()) this.tick();
+    if (this.hasRunning()) this.startTicking();
+  },
+
+  checkBook() {
+    if (this.data.notFound) return false;
+    if (!this.bookId || this.bookId === bookService.currentId()) return true;
+    this.closeSession("已经切到另一本", "回菜单重新打开做菜页");
+    return false;
+  },
+
+  checkActiveOrder() {
+    if (!this.checkBook()) return false;
+    const active = planService.getOrder();
+    if (active && active.id === this.order.id) return true;
+    this.closeSession("这张点菜单已结束", "回点菜单看看现在进行到哪了");
+    return false;
+  },
+
+  closeSession(emptyText, emptyDesc) {
+    this.stopTicking();
+    this.timers = {};
+    this.guardLeave(false);
+    this.setData({ notFound: true, emptyText, emptyDesc, running: [] });
   },
 
   onHide() {
@@ -173,9 +223,14 @@ Page({
 
   // 做菜的进度存到手机上，退出了回来接着做
   persist() {
-    if (!this.ids.length) return;
+    if (!this.ids.length || !this.checkBook()) return;
+    if (!this.soloId) {
+      const active = planService.getOrder();
+      if (!active || active.id !== this.order.id) return;
+    }
     const session = {
       dishIds: this.ids,
+      entries: this.entries,
       tab: this.data.tab || PREP,
       pos: this.pos,
       done: this.done,
@@ -235,6 +290,7 @@ Page({
 
   showDish(id) {
     const { dish, qty } = this.entries[id];
+    const images = this.stepImages[id];
     const next = this.nextDish(id);
     this.setData(
       Object.assign(
@@ -242,7 +298,9 @@ Page({
           tab: id,
           swiperKey: id,
           dish: { _id: dish._id, name: dish.name, qty, ingredientGroups: ingredientGroups(dish, qty) },
-          steps: dish.steps.map((s, i) => Object.assign({ key: i, text: s.text, image: s.image, hasTimer: s.timer > 0 }, this.timerView(id, i))),
+          steps: dish.steps.map((step, i) => Object.assign({
+            key: i, text: step.text, image: images ? images[i] : step.image, hasTimer: step.timer > 0,
+          }, this.timerView(id, i))),
           total: dish.steps.length,
           dishDone: !!this.done[id],
           nextText: this.soloId ? "" : next ? `下一道：${this.entries[next].dish.name}` : "这是最后一道了，做好就开饭",
@@ -289,8 +347,10 @@ Page({
   jumpTo(id, i) {
     this.pos[id] = i;
     if (this.data.tab === id) this.go(i);
-    else this.showDish(id);
-    this.persist();
+    else {
+      this.showDish(id);
+      this.persist();
+    }
   },
 
   onJumpStep(e) {
@@ -368,7 +428,6 @@ Page({
       });
     this.setData(data);
     this.guardLeave(this.hasRunning());
-    this.persist();
   },
 
   hasRunning() {
@@ -377,6 +436,7 @@ Page({
 
   // 开始 / 暂停 / 继续 / 再来一次（data-i 是这道菜的第几步）
   onTimerMain(e) {
+    if (!this.checkBook()) return;
     const id = this.data.tab;
     const i = e.currentTarget.dataset.i;
     const total = this.entries[id].dish.steps[i].timer;
@@ -392,11 +452,13 @@ Page({
       this.startTicking();
     }
     this.renderTimers();
+    this.persist();
   },
 
   onTimerReset(e) {
     delete this.timers[keyOf(this.data.tab, e.currentTarget.dataset.i)];
     this.renderTimers();
+    this.persist();
   },
 
   startTicking() {
@@ -409,6 +471,7 @@ Page({
   },
 
   tick() {
+    if (!this.checkBook()) return;
     const now = Date.now();
     const rang = [];
     Object.keys(this.timers).forEach((k) => {
@@ -422,7 +485,10 @@ Page({
     });
     if (!this.hasRunning()) this.stopTicking();
     this.renderTimers();
-    if (rang.length) this.ring(rang);
+    if (rang.length) {
+      this.persist();
+      this.ring(rang);
+    }
   },
 
   // 时间到：响铃 + 震动 + 弹窗，写明是哪道菜，点「去看看」跳过去
@@ -439,7 +505,7 @@ Page({
         ? `${items[0].name} · 第 ${items[0].i + 1} 步：${items[0].text}`
         : items.map((x) => `${x.name} · 第 ${x.i + 1} 步`).join("\n");
     ui.confirm({ title: "⏰ 时间到了", content, confirmText: "去看看", cancelText: "知道了" }).then((go) => {
-      if (go) this.jumpTo(items[0].id, items[0].i);
+      if (go && this.checkBook()) this.jumpTo(items[0].id, items[0].i);
     });
   },
 
@@ -459,16 +525,16 @@ Page({
   // 这道做好了，切到下一道；都做好了就开饭
   onDishDone() {
     const id = this.data.tab;
-    this.done[id] = true;
+    this.done[id] = this.entries[id].qty;
     this.pos[id] = this.entries[id].dish.steps.length;
     const next = this.nextDish();
-    this.persist();
     if (!next) {
       this.showDish(id);
       this.onServe();
       return;
     }
     this.showDish(next);
+    this.persist();
     ui.toast(`下一道：${shortName(this.entries[next].dish.name)}`);
   },
 
@@ -481,6 +547,7 @@ Page({
 
   // 开饭：去开饭页把这顿记下来（做好了的默认勾上）。计时和进度都留着，返回还能接着做
   onServe() {
+    if (!this.checkBook()) return;
     this.persist();
     const url = this.soloId
       ? `/pages/log-edit/index?dishId=${encodeURIComponent(this.soloId)}&solo=1`

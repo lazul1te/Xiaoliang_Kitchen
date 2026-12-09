@@ -54,10 +54,13 @@
 }
 
 .m-dish {
+  border-bottom: 2rpx solid var(--line);
+}
+
+.m-dish-main {
   display: flex;
   align-items: center;
   min-height: 92rpx;
-  border-bottom: 2rpx solid var(--line);
 }
 
 .m-dish:last-child {
@@ -95,6 +98,28 @@
   flex-shrink: 0;
   font-size: var(--fs-small);
   color: var(--text-3);
+}
+
+.m-portions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  column-gap: 24rpx;
+  row-gap: 12rpx;
+  padding: 0 0 18rpx 56rpx;
+}
+
+.m-portions-label {
+  font-size: var(--fs-sub);
+  color: var(--text-2);
+}
+
+.m-portions .stepper-num {
+  min-width: 94rpx;
+}
+
+.m-portions .stepper-btn.disabled {
+  opacity: 0.38;
 }
 
 .checkbox {

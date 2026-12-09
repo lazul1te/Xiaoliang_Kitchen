@@ -64,8 +64,8 @@ function sync() {
       const bookId = book.currentId();
       const startWrites = writes;
       return db.loadBook(bookId).then((data) => {
-        if (syncing === task) syncing = null;
-        if (bookId !== book.currentId()) return false; // 这期间换了一本，取回来的不要了
+        if (syncing !== task || bookId !== book.currentId()) return false; // 切过本的旧回包也不要
+        syncing = null;
         if (writes !== startWrites) return sync();
         const next = {
           categories: sortCategories(data.categories.map(normalizeCategory)),

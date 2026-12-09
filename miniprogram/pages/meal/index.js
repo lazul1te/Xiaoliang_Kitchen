@@ -1,5 +1,5 @@
 // 开饭啦：这顿做了哪些菜（没做的取消勾选，留在菜篮下次做）、整桌照片、每道菜打个分、掌勺、心得，一次记下来。
-// 先下单再开饭：从菜篮「做好了，开饭」、一起做（?from=cook，点过「做好了」的默认勾上）、忘了开饭的提醒（?date=那天）进来。
+// 先下单再开饭：从菜篮「做好了，开饭」、一起做或忘了开饭的提醒（?date=那天）进来，有做菜进度时按进度填份数。
 // 每道做了的菜各记一条做菜记录，日期默认是点菜单上那天；记好以后点菜单的编号就用掉了，一起做的进度清掉。
 // ?id=这一顿：改一改记好的一顿（整桌照片、哪天、哪一顿、掌勺、心得、每道菜的分数），做了哪些菜不能改
 const dishService = require("../../services/dish");
@@ -12,14 +12,19 @@ const cookSession = require("../../services/cook-session");
 const storage = require("../../utils/storage");
 const ui = require("../../utils/ui");
 const { dateValue } = require("../../utils/log");
+const { mealEntries } = require("../../utils/meal");
 const { MEALS, dateText, orderNoText, recentNames } = require("../../utils/order");
 
 const COOK_NAME_KEY = "cook_name"; // 这台手机上次写的掌勺（打卡页、菜篮也用）
 
+function servingDish(dish, availableQty, { qty = availableQty, checked = false, rating = 0 } = {}) {
+  return { id: dish._id, dishId: dish._id, name: dish.name, availableQty, qty: Math.min(availableQty, qty), checked, rating };
+}
+
 Page({
   data: {
     ready: false,
-    dishes: [], // 菜篮里的菜 [{ dishId, name, qty, checked, rating }]
+    dishes: [], // 菜篮里的菜 [{ dishId, name, availableQty, qty, checked, rating }]，qty 是这顿勾选的份数
     madeCount: 0, // 勾上了几道
     photo: "", // 整桌照片（手机上的临时文件）
     date: "",
@@ -45,10 +50,15 @@ Page({
     let logs = [];
     try {
       dishes = await dishService.listDishes();
+      this.bookId = bookService.currentId();
       logs = await logService.listLogs().catch(() => []);
       await planService.sync().catch(() => {});
     } catch (err) {
       await ui.alert("没读到数据", ui.errorText(err));
+      wx.navigateBack();
+      return;
+    }
+    if (this.bookId !== bookService.currentId()) {
       wx.navigateBack();
       return;
     }
@@ -75,17 +85,25 @@ Page({
     const want = options.date || order.date;
     const date = /^\d{4}-\d{2}-\d{2}$/.test(want) && want <= today ? want : today;
     const cook = order.cook || storage.get(COOK_NAME_KEY) || "";
-    // 从一起做过来：点过「做好了」的勾上，没点的先不勾（一道都没点就全勾上）
-    const session = options.from === "cook" ? cookSession.load(order) : null;
-    const doneIds = session ? planned.filter((d) => session.done[d._id]).map((d) => d._id) : [];
-    const checked = (id) => !doneIds.length || doneIds.indexOf(id) >= 0;
-    this.bookId = bookService.currentId();
+    const session = cookSession.load(order, this.bookId);
+    const done = session ? session.done : {};
+    const someDone = planned.some((dish) => done[dish._id]);
+    const started = new Set(session ? session.dishIds : []);
     this.photoUploads = new Map();
     this.basket = plan.items;
     this.order = order;
     this.setData({
       ready: true,
-      dishes: planned.map((d) => ({ dishId: d._id, name: d.name, qty: plan.items[d._id], checked: checked(d._id), rating: 0 })),
+      dishes: planned.map((dish) => {
+        const id = dish._id;
+        const availableQty = plan.items[id];
+        if (!session) return servingDish(dish, availableQty, { checked: true });
+        // 补勾未标记完成的菜时，也优先用开做时的份数。
+        const entry = session.entries[id];
+        const qty = done[id] || (entry && entry.qty) || availableQty;
+        const checked = someDone ? !!done[id] : started.has(id);
+        return servingDish(dish, availableQty, { qty, checked });
+      }),
       date,
       today,
       yesterday: dateValue(now - 24 * 3600 * 1000),
@@ -101,10 +119,12 @@ Page({
   // 改一改：读出记好的这一顿和它的做菜记录
   async loadMeal(id) {
     let meal;
+    let bookId;
     let logs = [];
     let dishes = [];
     try {
       meal = (await mealService.listMeals()).find((m) => m._id === id);
+      bookId = bookService.currentId();
       logs = await logService.listLogs();
       dishes = await dishService.listDishes();
     } catch (err) {
@@ -112,30 +132,31 @@ Page({
       wx.navigateBack();
       return;
     }
-    const mine = meal ? logs.filter((l) => l.mealId === id) : [];
+    if (bookId !== bookService.currentId()) {
+      wx.navigateBack();
+      return;
+    }
+    const mine = mealEntries(meal, logs);
     if (!mine.length) {
       await ui.alert("这一顿找不到了", "可能已经被删掉了");
       wx.navigateBack();
       return;
     }
-    const qty = {};
-    const rank = {};
-    meal.items.forEach((item, index) => {
-      qty[item.dishId] = item.qty;
-      rank[item.dishId] = index;
-    });
-    const at = (l) => (l.dishId in rank ? rank[l.dishId] : 999);
-    const nameOf = (l) => (dishes.find((d) => d._id === l.dishId) || {}).name || l.dishName;
+    const names = new Map(dishes.map(({ _id, name }) => [_id, name]));
     const now = Date.now();
     wx.setNavigationBarTitle({ title: "改一改这一顿" });
     this.mealId = id;
+    this.mealEdit = {
+      bookId,
+      meal,
+      ratings: Object.fromEntries(mine.map(({ log }) => [log._id, log.rating])),
+    };
     this.setData({
       ready: true,
       isEdit: true,
-      dishes: mine
-        .slice()
-        .sort((a, b) => at(a) - at(b))
-        .map((l) => ({ logId: l._id, dishId: l.dishId, name: nameOf(l), qty: qty[l.dishId] || 1, checked: true, rating: l.rating })),
+      dishes: mine.map(({ log, item }) => ({
+        id: log._id, dishId: item.dishId, name: names.get(item.dishId) || item.dishName, qty: item.qty, checked: true, rating: log.rating,
+      })),
       photo: meal.photo,
       date: meal.date,
       today: dateValue(now),
@@ -169,6 +190,15 @@ Page({
     const i = e.currentTarget.dataset.i;
     this.setData({ [`dishes[${i}].checked`]: !this.data.dishes[i].checked });
     this.countMade();
+  },
+
+  onChangeQty(e) {
+    if (this.data.isEdit) return;
+    const { i, delta } = e.currentTarget.dataset;
+    const dish = this.data.dishes[i];
+    if (!dish || !dish.checked || (delta !== -1 && delta !== 1)) return;
+    const qty = Math.max(1, Math.min(dish.availableQty, dish.qty + delta));
+    this.setData({ [`dishes[${i}].qty`]: qty });
   },
 
   // 再点一下同一颗星，就是不打分
@@ -219,15 +249,16 @@ Page({
       wx.navigateBack();
       return;
     }
+    const dishes = await dishService.listDishes();
+    if (bookService.currentId() !== this.bookId) {
+      wx.navigateBack();
+      return;
+    }
     this.order = order;
     this.basket = items;
-    const current = this.data.dishes;
-    const dishes = await dishService.listDishes();
+    const current = new Map(this.data.dishes.map((row) => [row.dishId, row]));
     this.setData({
-      dishes: dishes.filter((dish) => items[dish._id]).map((dish) => {
-        const previous = current.find((row) => row.dishId === dish._id);
-        return { dishId: dish._id, name: dish.name, qty: items[dish._id], checked: !!(previous && previous.checked), rating: previous ? previous.rating : 0 };
-      }),
+      dishes: dishes.filter((dish) => items[dish._id]).map((dish) => servingDish(dish, items[dish._id], current.get(dish._id))),
     });
     this.countMade();
   },
@@ -300,10 +331,10 @@ Page({
     const { date, meal, cook, note, photo } = this.data;
     const ratings = {};
     this.data.dishes.forEach((d) => {
-      ratings[d.logId] = d.rating;
+      ratings[d.id] = d.rating;
     });
     try {
-      await mealService.update(this.mealId, { date, meal, cook, note, photo, ratings });
+      await mealService.update(this.mealId, { date, meal, cook, note, photo, ratings }, this.mealEdit);
     } catch (err) {
       wx.hideLoading();
       this.saving = false;

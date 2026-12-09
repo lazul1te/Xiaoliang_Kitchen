@@ -3,9 +3,11 @@
 // 云函数还没部署时退回直接用文件 ID：自己传的照片照样能看，家人传的看不到（「我的 → 检查一下云开发」会提示）。
 const cloud = require("./cloud");
 const api = require("./api");
+const book = require("./book");
 
 const TTL = 9 * 60 * 1000; // 临时链接至少 10 分钟有效，提前 1 分钟换新的
 const BATCH = 50;
+const BOOK_PHOTO = /^cloud:\/\/[^/]+\/(?:books\/([\w-]+)\/)?(?:covers|thumbs|steps|logs|wishes)\/[^/]+$/;
 
 const cache = {}; // 文件 ID → { url, expires }
 let queue = []; // 等着换链接的 { id, resolve }
@@ -53,14 +55,20 @@ function urlOf(id, fresh) {
   });
 }
 
-// 删照片：交给云函数（家人传的也能删）；云函数没部署时自己删，删不掉家人的就算了，只是多占一点空间
-function remove(ids) {
-  const list = ids.filter(isCloudFile);
+// 异步操作传入开始时的本本 ID，清理只处理这本的照片。
+function remove(ids, bookId = book.currentId()) {
+  const list = [...new Set(ids.filter((id) => {
+    const match = isCloudFile(id) && BOOK_PHOTO.exec(id);
+    return match && (match[1] || "legacy") === bookId;
+  }))];
   if (!list.length) return Promise.resolve();
   list.forEach((id) => delete cache[id]);
-  return api.call("removeFiles", { fileIDs: list }).catch(() => {
+  return api.call("removeFiles", { bookId, fileIDs: list }).catch(async (err) => {
+    if (err.code !== "NO_API") return;
     cloud.init();
-    return wx.cloud.deleteFile({ fileList: list }).catch(() => {});
+    const batches = [];
+    for (let i = 0; i < list.length; i += BATCH) batches.push(list.slice(i, i + BATCH));
+    await Promise.allSettled(batches.map(async (fileList) => wx.cloud.deleteFile({ fileList })));
   });
 }
 

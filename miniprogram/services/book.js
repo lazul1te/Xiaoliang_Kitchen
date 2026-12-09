@@ -354,8 +354,18 @@ const peek = (code) => api.call("peekCode", { code });
 // 申请加入，返回 "pending"（等本主同意）或 "member"（已经在里面了）
 const requestJoin = async (code, myName) => (await act("requestJoin", { code, myName })).status;
 const cancelRequest = (bookId) => act("cancelRequest", { bookId });
-const approve = (bookId, memberId) => act("approve", { bookId, memberId });
-const reject = (bookId, memberId) => act("reject", { bookId, memberId });
+
+async function reviewRequest(action, bookId, requestId) {
+  try {
+    return await act(action, { bookId, memberId: requestId });
+  } catch (err) {
+    if (err.code === "GONE" || err.code === "BOOK_CHANGED") await act("books", {}).catch(() => {});
+    throw err;
+  }
+}
+
+const approve = (bookId, requestId) => reviewRequest("approve", bookId, requestId);
+const reject = (bookId, requestId) => reviewRequest("reject", bookId, requestId);
 const rename = (bookId, name) => act("renameBook", { bookId, name });
 const setMyName = (bookId, name) => act("setMyName", { bookId, name });
 const newCode = (bookId) => act("newCode", { bookId });

@@ -2,7 +2,7 @@
 //   users  每人一条，_id 就是 openid：个人本本是哪本、默认进哪本（空的是上次用的那本）、上次用的哪本、
 //          输错家庭码的时间、给 TA 的通知（申请通过了 / 没通过 / 被移出了）
 //   books  每本一条：名字、type（personal / family）、本主 owner、成员 members { openid: { name, joinedAt } }、
-//          加入申请 requests { openid: { name, at } }、家庭码 code
+//          加入申请 requests { openid: { id, name, at } }、家庭码 code
 // 加入家庭本本要先申请，本主同意了才算加入；退出不用谁同意。小程序里看不到别人的 openid，成员用 memberId 称呼。
 const crypto = require("crypto");
 const legacy = require("./legacy");
@@ -37,6 +37,8 @@ const DELETE_LEASE_MS = 60 * 1000; // 比云函数默认超时长，硬超时后
 
 const personalIdOf = (openid) => `p${hash(openid).slice(0, 20)}`;
 const memberIdOf = (bookId, openid) => hash(`${bookId}:${openid}`).slice(0, 12);
+// 部署前已有的申请继续显示和处理。之后重新提交会生成自己的 ID。
+const requestIdOf = (book, openid) => book.requests[openid].id || memberIdOf(book._id, openid);
 const now = () => Date.now();
 
 function bookName(value) {
@@ -145,7 +147,7 @@ function view(book, openid) {
   const requests =
     family && owner && !book.deleting
       ? Object.keys(book.requests || {})
-          .map((id) => ({ id: memberIdOf(book._id, id), name: book.requests[id].name || "", at: book.requests[id].at || 0 }))
+          .map((id) => ({ id: requestIdOf(book, id), name: book.requests[id].name || "", at: book.requests[id].at || 0 }))
           .sort((a, b) => a.at - b.at)
       : [];
   return {
@@ -322,7 +324,7 @@ async function requestJoin(ctx, { code, myName }) {
   if (status !== "member") {
     if ((await familyCount(ctx.openid)) >= MAX_FAMILY) throw fail("LIMIT", `你已经加了 ${MAX_FAMILY} 本家庭本本，先退出一本再申请`);
     if (!status && Object.keys(book.requests || {}).length >= MAX_REQUESTS) throw fail("FULL", "这本的加入申请太多了，让本主先处理一下");
-    await updateActiveBook(book, { [`requests.${ctx.openid}`]: _.set({ name, at: now() }) });
+    await updateActiveBook(book, { [`requests.${ctx.openid}`]: _.set({ id: randomId("a"), name, at: now() }) });
   }
   return Object.assign({ status: status === "member" ? "member" : "pending", bookId: book._id }, await summary(ctx));
 }
@@ -340,11 +342,16 @@ function openidOf(map, bookId, memberId) {
   return Object.keys(map || {}).find((id) => memberIdOf(bookId, id) === memberId) || "";
 }
 
-// 本主同意 / 不同意
-async function approve(ctx, { bookId, memberId }) {
+function applicantOf(book, requestId) {
+  const openid = Object.keys(book.requests || {}).find((id) => requestIdOf(book, id) === requestId);
+  if (!openid) throw fail("GONE", "这条申请已撤回或有变化，请查看最新申请");
+  return openid;
+}
+
+// 本主同意 / 不同意。旧客户端的 memberId 参数也取自申请列表的 id。
+async function approve(ctx, { bookId, memberId: requestId }) {
   const book = await ownedBook(ctx, bookId);
-  const openid = openidOf(book.requests, bookId, memberId);
-  if (!openid) throw fail("GONE", "这个申请已经没有了，可能 TA 撤回了");
+  const openid = applicantOf(book, requestId);
   if ((await familyCount(openid)) >= MAX_FAMILY) throw fail("LIMIT", `TA 已经加了 ${MAX_FAMILY} 本家庭本本，加不进来了`);
   const request = book.requests[openid];
   await updateActiveBook(book, {
@@ -355,13 +362,11 @@ async function approve(ctx, { bookId, memberId }) {
   return summary(ctx);
 }
 
-async function reject(ctx, { bookId, memberId }) {
+async function reject(ctx, { bookId, memberId: requestId }) {
   const book = await ownedBook(ctx, bookId);
-  const openid = openidOf(book.requests, bookId, memberId);
-  if (openid) {
-    await updateActiveBook(book, { [`requests.${openid}`]: _.remove() });
-    await notify(openid, { type: "rejected", bookId, name: book.name });
-  }
+  const openid = applicantOf(book, requestId);
+  await updateActiveBook(book, { [`requests.${openid}`]: _.remove() });
+  await notify(openid, { type: "rejected", bookId, name: book.name });
   return summary(ctx);
 }
 

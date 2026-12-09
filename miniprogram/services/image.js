@@ -60,7 +60,7 @@ async function uploadCover(tempPath, folder, bookId = book.currentId()) {
   const results = await Promise.allSettled([upload(tempPath, folder || "covers", bookId), upload(thumbPath, "thumbs", bookId)]);
   const failed = results.find((result) => result.status === "rejected");
   if (failed) {
-    await remove(results.filter((result) => result.status === "fulfilled").map((result) => result.value));
+    await remove(results.filter((result) => result.status === "fulfilled").map((result) => result.value), bookId);
     throw failed.reason;
   }
   return { cover: results[0].value, thumb: results[1].value };
@@ -71,8 +71,8 @@ function uploadPhoto(tempPath, bookId) {
 }
 
 // 删掉云存储里的照片（家人传的也能删）。删不掉也不影响使用，只是多占一点空间，所以不报错
-function remove(fileIDs) {
-  return photo.remove(fileIDs);
+function remove(fileIDs, bookId) {
+  return photo.remove(fileIDs, bookId);
 }
 
 module.exports = { isCloudFile, choose, uploadCover, uploadPhoto, remove };

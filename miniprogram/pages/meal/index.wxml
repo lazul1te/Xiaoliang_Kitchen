@@ -16,19 +16,32 @@
   <view class="card">
     <view class="card-title">这顿做了哪些</view>
     <view wx:if="{{isEdit}}" class="hint">要删掉哪道菜，在记录页点开那道菜删</view>
-    <view wx:else class="hint">没做的取消勾选，会留在菜篮里下次做</view>
-    <view wx:for="{{dishes}}" wx:key="dishId" class="m-dish {{item.checked ? '' : 'off'}}">
-      <view class="m-pick" data-i="{{index}}" bindtap="onToggleDish" hover-class="{{isEdit ? 'none' : 'tap-row'}}" hover-stay-time="100">
-        <view wx:if="{{!isEdit}}" class="checkbox {{item.checked ? 'on' : ''}}">{{item.checked ? '✓' : ''}}</view>
-        <text class="m-name">{{item.name}}</text>
-        <text wx:if="{{item.qty > 1}}" class="m-qty">×{{item.qty}}</text>
+    <view wx:else class="hint">勾选做了的菜，按实际份数记下来</view>
+    <view wx:for="{{dishes}}" wx:key="id" class="m-dish {{item.checked ? '' : 'off'}}">
+      <view class="m-dish-main">
+        <view class="m-pick" data-i="{{index}}" bindtap="onToggleDish" hover-class="{{isEdit ? 'none' : 'tap-row'}}" hover-stay-time="100">
+          <view wx:if="{{!isEdit}}" class="checkbox {{item.checked ? 'on' : ''}}">{{item.checked ? '✓' : ''}}</view>
+          <text class="m-name">{{item.name}}</text>
+          <text wx:if="{{isEdit && item.qty > 1}}" class="m-qty">×{{item.qty}}</text>
+        </view>
+        <view wx:if="{{item.checked}}" class="stars">
+          <!-- 里面这层用 si 当序号，data-i 才是外面那道菜的序号 -->
+          <text wx:for="{{stars}}" wx:for-item="s" wx:for-index="si" wx:key="*this" class="star {{item.rating >= s ? 'on' : ''}}"
+                data-i="{{index}}" data-value="{{s}}" bindtap="onStar">★</text>
+        </view>
+        <text wx:else class="m-left">留在菜篮 {{item.availableQty}} 份</text>
       </view>
-      <view wx:if="{{item.checked}}" class="stars">
-        <!-- 里面这层用 si 当序号，data-i 才是外面那道菜的序号 -->
-        <text wx:for="{{stars}}" wx:for-item="s" wx:for-index="si" wx:key="*this" class="star {{item.rating >= s ? 'on' : ''}}"
-              data-i="{{index}}" data-value="{{s}}" bindtap="onStar">★</text>
+      <view wx:if="{{!isEdit && item.checked && item.availableQty > 1}}" class="m-portions">
+        <text class="m-portions-label">做了</text>
+        <view class="stepper">
+          <view class="stepper-btn minus {{item.qty === 1 ? 'disabled' : ''}}" data-i="{{index}}" data-delta="{{-1}}"
+                bindtap="onChangeQty" aria-label="少记一份" hover-class="tap" hover-stay-time="100">−</view>
+          <text class="stepper-num">{{item.qty}} 份</text>
+          <view class="stepper-btn plus {{item.qty === item.availableQty ? 'disabled' : ''}}" data-i="{{index}}" data-delta="{{1}}"
+                bindtap="onChangeQty" aria-label="多记一份" hover-class="tap" hover-stay-time="100">+</view>
+        </view>
+        <text wx:if="{{item.qty < item.availableQty}}" class="m-left">留在菜篮 {{item.availableQty - item.qty}} 份</text>
       </view>
-      <text wx:else class="m-left">留在菜篮</text>
     </view>
   </view>
 

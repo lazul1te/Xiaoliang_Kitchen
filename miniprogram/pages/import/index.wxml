@@ -1,6 +1,6 @@
 <view class="import">
   <view class="card">
-    <view class="para">可恢复备份或导入中文菜谱模板。同名菜谱和已有库存项保留目标本里的内容。</view>
+    <view class="para">可恢复备份或导入中文菜谱模板。同名菜谱保留目标本的内容，并可补齐缺少的照片。已有库存项保持原状态。</view>
   </view>
 
   <view class="card">
@@ -56,8 +56,9 @@
         <view wx:if="{{item.message}}" class="skip">{{item.message}}</view>
       </view>
       <view wx:if="{{report.logsLinked}}" class="skip">补回 {{report.logsLinked}} 条做菜记录的按顿关联</view>
-      <view wx:if="{{report.unavailablePhotos}}" class="skip">{{report.unavailablePhotos}} 张原图已失效或无法访问，没有可恢复的图片内容</view>
-      <view wx:if="{{report.uncheckedPhotos}}" class="skip">{{report.uncheckedPhotos}} 张原图暂时无法核实</view>
+      <view wx:if="{{report.logsPending}}" class="skip">{{report.logsPending}} 条做菜记录已保存，导入对应整顿后可用这份文件补回关联</view>
+      <view wx:if="{{report.unavailablePhotos}}" class="skip">{{report.unavailablePhotos}} 张原图找不到或无法访问，可以重新选带照片的备份补图</view>
+      <view wx:if="{{report.uncheckedPhotos}}" class="skip">{{report.uncheckedPhotos}} 张照片暂时没恢复，可点「补导」重试</view>
     </view>
   </view>
 

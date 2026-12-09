@@ -93,7 +93,7 @@
             <view class="finish-emoji">{{dishDone ? '✅' : '🍳'}}</view>
             <view class="finish-title">{{dish.name}}{{dishDone ? '做好了' : '做好了吗？'}}</view>
             <view class="finish-desc">{{nextText}}</view>
-            <view wx:if="{{!dishDone}}" class="btn-primary finish-btn" bindtap="onDishDone" hover-class="tap" hover-stay-time="100">这道做好了</view>
+            <view wx:if="{{!dishDone}}" class="btn-primary finish-btn" bindtap="onDishDone" hover-class="tap" hover-stay-time="100">{{dish.qty > 1 ? '做好了 ' + dish.qty + ' 份' : '这道做好了'}}</view>
             <view wx:else class="btn-outline finish-btn" bindtap="onDishUndo" hover-class="tap" hover-stay-time="100">还没好，接着做</view>
             <view class="finish-skip" bindtap="onServe" hover-class="tap" hover-stay-time="100">{{solo ? '记一笔' : '直接开饭'}}</view>
           </view>
@@ -108,7 +108,7 @@
     <block wx:else>
       <view class="nav-btn {{current === 0 ? 'disabled' : ''}}" bindtap="onPrev" hover-class="tap" hover-stay-time="100">上一步</view>
       <view wx:if="{{current !== total}}" class="nav-btn main" bindtap="onNext" hover-class="tap" hover-stay-time="100">{{current === total - 1 ? '做完了' : '下一步'}}</view>
-      <view wx:elif="{{!dishDone}}" class="nav-btn main" bindtap="onDishDone" hover-class="tap" hover-stay-time="100">这道做好了</view>
+      <view wx:elif="{{!dishDone}}" class="nav-btn main" bindtap="onDishDone" hover-class="tap" hover-stay-time="100">{{dish.qty > 1 ? '做好了 ' + dish.qty + ' 份' : '这道做好了'}}</view>
       <view wx:else class="nav-btn main" bindtap="onServe" hover-class="tap" hover-stay-time="100">{{solo ? '记一笔' : '开饭'}}</view>
     </block>
   </view>

@@ -2,6 +2,7 @@
 // 每个操作都先查你是不是这本的成员（memberBook）。写法跟云数据库差不多：get / add / update / remove，
 // update 里的 { $op: "set" | "inc" | "remove" } 换成数据库的 _.set / _.inc / _.remove（只认第一层的字段）
 const photos = require("./photos");
+const history = require("./history");
 const {
   db,
   _,
@@ -17,12 +18,12 @@ const {
   findOne,
   fetchAll,
   countOf,
-  addOnce,
   scopeOf,
   belongs,
   planId,
   present,
   memberBook,
+  runBookWrite,
 } = require("./common");
 
 const LOAD_BUDGET = 512 * 1024; // 一次最多回这么多字节，数据多了分几次给
@@ -65,10 +66,15 @@ async function tagLegacy(lists) {
   );
 }
 
-async function loadWindow(name, scope, skip) {
+async function loadWindow(name, scope, skip, afterId) {
   try {
-    const res = await db.collection(name).where(scope)
-      .orderBy("createdAt", "asc").orderBy("_id", "asc").skip(skip).limit(LOAD_WINDOW).get();
+    const where = afterId ? _.and([scope, { _id: _.gt(afterId) }]) : scope;
+    let query = db.collection(name).where(where);
+    // 已发出的旧续页仍按原顺序读取。新请求用唯一 ID 续页，前面删了一条也不会漏掉下一条。
+    query = afterId === undefined
+      ? query.orderBy("createdAt", "asc").orderBy("_id", "asc").skip(skip)
+      : query.orderBy("_id", "asc");
+    const res = await query.limit(LOAD_WINDOW).get();
     return res.data;
   } catch (err) {
     if (isCollectionMissing(err)) return [];
@@ -76,16 +82,18 @@ async function loadWindow(name, scope, skip) {
   }
 }
 
-// 打开一本：cursor 指向下次要读的集合和偏移，续页时跳过已经取完的集合。
+// 打开一本：用集合序号和本页最后一个 ID 续读。skip 保留给旧客户端判断进度。
 async function load(ctx, { bookId, cursor }) {
   const book = await memberBook(ctx, bookId);
-  const from = cursor || { c: 0, skip: 0 };
-  if (!Number.isInteger(from.c) || from.c < 0 || from.c >= DATA.length || !Number.isSafeInteger(from.skip) || from.skip < 0) {
+  const from = cursor || { c: 0, skip: 0, afterId: "" };
+  if (!Number.isInteger(from.c) || from.c < 0 || from.c >= DATA.length || !Number.isSafeInteger(from.skip) || from.skip < 0 ||
+      (from.afterId !== undefined && typeof from.afterId !== "string")) {
     throw fail("BAD_INPUT", "加载位置有误，请重新打开小本本");
   }
   const scope = scopeOf(book);
+  const after = (index) => (from.afterId === undefined ? undefined : index === from.c ? from.afterId : "");
   const lists = await Promise.all(DATA.map((name, index) =>
-    index < from.c ? [] : loadWindow(name, scope, index === from.c ? from.skip : 0)
+    index < from.c ? [] : loadWindow(name, scope, index === from.c ? from.skip : 0, after(index))
   ));
   if (book.legacy) await tagLegacy(lists);
   const out = { cursor: null };
@@ -96,18 +104,23 @@ async function load(ctx, { bookId, cursor }) {
   for (let c = from.c; c < DATA.length; c++) {
     const docs = lists[c];
     const skip = c === from.c ? from.skip : 0;
+    const continuation = (read) => {
+      const next = { c, skip: skip + read };
+      if (from.afterId !== undefined) next.afterId = read ? docs[read - 1]._id : after(c);
+      return next;
+    };
     for (let i = 0; i < docs.length; i++) {
       const doc = present(docs[i]);
       const size = Buffer.byteLength(JSON.stringify(doc));
       if (size > budget && budget < LOAD_BUDGET) {
-        out.cursor = { c, skip: skip + i };
+        out.cursor = continuation(i);
         return out;
       }
       budget -= size;
       out[DATA[c]].push(doc);
     }
     if (docs.length === LOAD_WINDOW) {
-      out.cursor = { c, skip: skip + docs.length };
+      out.cursor = continuation(docs.length);
       return out;
     }
   }
@@ -126,17 +139,49 @@ async function get(ctx, { bookId, collection, id }) {
   return belongs(book, doc) ? present(doc) : null;
 }
 
+function orderClientRequired() {
+  return fail("UPDATE_REQUIRED", "点菜单和开饭已更新，请重新打开最新版小程序再操作");
+}
+
+function requireHistoryAction(collection) {
+  if (collection === "meals" || collection === "cook_logs") {
+    throw fail("UPDATE_REQUIRED", "做菜记录已更新，请重新打开最新版小程序再修改或删除");
+  }
+}
+
+function changesOrder(data) {
+  return Object.keys(data || {}).some((key) => /^(order|lastMealNo)(\.|$)/.test(key));
+}
+
+function hasBasketItems(items) {
+  return Object.values(items || {}).some((qty) => Number(qty) > 0);
+}
+
 async function add(ctx, { bookId, collection, data }) {
   const book = await memberBook(ctx, bookId);
   checkCollection(collection, true);
   const doc = Object.assign({}, data);
+  // 旧版先写逐道记录再写整顿，没有可校验的订单 ID。挡在第一笔，避免留下重复或半顿记录。
+  if ((collection === "cook_logs" && doc.mealId) || (collection === "meals" && Number(doc.no) > 0) ||
+      (collection === "plans" && doc._id === "current" && changesOrder(doc))) {
+    throw orderClientRequired();
+  }
   delete doc._openid;
   doc.bookId = book._id;
-  if (collection === "plans") doc._id = planId(book, data && data._id);
-  else if (doc._id !== undefined && !ID.test(doc._id)) throw fail("BAD_INPUT", "记录的 _id 不对");
+  if (collection === "plans") {
+    const id = planId(book, doc._id);
+    delete doc._id;
+    return writing("plans", () => runBookWrite(ctx, bookId, async (transaction) => {
+      const ref = transaction.collection("plans").doc(id);
+      if ((await ref.get()).data) throw fail("DUPLICATE", "duplicate：这条记录已经有了");
+      await ref.set({ data: doc });
+      return { _id: data._id };
+    }));
+  }
+  if (doc._id !== undefined && !ID.test(doc._id)) throw fail("BAD_INPUT", "记录的 _id 不对");
   try {
     const res = await writing(collection, () => db.collection(collection).add({ data: doc }));
-    return { _id: collection === "plans" ? data._id : res._id };
+    return { _id: res._id };
   } catch (err) {
     if (isDuplicate(err)) throw fail("DUPLICATE", "duplicate：这条记录已经有了");
     throw err;
@@ -146,19 +191,26 @@ async function add(ctx, { bookId, collection, data }) {
 async function update(ctx, { bookId, collection, id, data }) {
   const book = await memberBook(ctx, bookId);
   checkCollection(collection, true);
+  if (collection === "plans" && id === "current" && changesOrder(data)) throw orderClientRequired();
   const patch = decode(data);
   if (collection === "plans") {
-    // 这本的菜篮、库存、想吃清单还没有：先建一条空的再改
     const docId = planId(book, id);
-    const run = () => db.collection("plans").doc(docId).update({ data: patch });
-    let res = await writing("plans", run);
-    if (res.stats.updated === 0 && !(await findOne("plans", docId))) {
-      await addOnce("plans", { _id: docId, bookId: book._id, createdAt: Date.now() });
-      res = await run();
-    }
-    return { updated: res.stats.updated };
+    const updatesBasket = id === "current" && Object.keys(patch).some((key) => /^items(\.|$)/.test(key));
+    return writing("plans", () => runBookWrite(ctx, bookId, async (transaction) => {
+      const ref = transaction.collection("plans").doc(docId);
+      const { data: current } = await ref.get();
+      if (!current) await ref.set({ data: { bookId, createdAt: Date.now() } });
+      const res = await ref.update({ data: patch });
+      // 旧版从缓存决定是否撤单。删完最后一道时自动撤单，旧空单也不能跟着新加的菜继续。
+      if (updatesBasket && current && current.order &&
+          (!hasBasketItems(current.items) || !hasBasketItems((await ref.get()).data.items))) {
+        await ref.update({ data: { order: _.remove(), updatedAt: Date.now() } });
+      }
+      return { updated: res.stats.updated };
+    }));
   }
   if (!belongs(book, await findOne(collection, id))) return { updated: 0 };
+  requireHistoryAction(collection);
   const res = await db.collection(collection).doc(String(id)).update({ data: patch });
   return { updated: res.stats.updated };
 }
@@ -166,7 +218,28 @@ async function update(ctx, { bookId, collection, id, data }) {
 async function remove(ctx, { bookId, collection, id }) {
   const book = await memberBook(ctx, bookId);
   checkCollection(collection, false);
+  if (collection === "dishes") {
+    return runBookWrite(ctx, bookId, async (transaction) => {
+      const ref = transaction.collection(collection).doc(String(id));
+      if (!belongs(book, (await ref.get()).data)) return { removed: 0 };
+      const res = await ref.remove();
+      const basket = transaction.collection("plans").doc(planId(book, "current"));
+      const plan = await basket.get().then((result) => result.data).catch((err) => {
+        if (isCollectionMissing(err)) return null;
+        throw err;
+      });
+      if (plan && plan.items && Object.prototype.hasOwnProperty.call(plan.items, id)) {
+        const items = Object.assign({}, plan.items);
+        delete items[id];
+        const data = { items: _.set(items), updatedAt: Date.now() };
+        if (plan.order && !hasBasketItems(items)) data.order = _.remove();
+        await basket.update({ data });
+      }
+      return { removed: res.stats.removed };
+    });
+  }
   if (!belongs(book, await findOne(collection, id))) return { removed: 0 };
+  requireHistoryAction(collection);
   const res = await db.collection(collection).doc(String(id)).remove();
   return { removed: res.stats.removed };
 }
@@ -180,12 +253,12 @@ async function count(ctx, { bookId, collection }) {
 // ---------- 复制菜到另一本 ----------
 
 // 一道菜复制过去：照片也复制一份（放到那本的文件夹里，那本的人才看得到）
-async function copyDish(dish, to, categoryId) {
+async function copyDish(ctx, dish, to, categoryId) {
   const steps = Array.isArray(dish.steps) ? dish.steps : [];
   const [cover, coverThumb, images] = await Promise.all([
-    photos.copy(dish.cover, to._id),
-    photos.copy(dish.coverThumb, to._id),
-    Promise.all(steps.map((s) => photos.copy(s && s.image, to._id))),
+    photos.copy(ctx, dish.cover, to._id),
+    photos.copy(ctx, dish.coverThumb, to._id),
+    Promise.all(steps.map((s) => photos.copy(ctx, s && s.image, to._id))),
   ]);
   const now = Date.now();
   const doc = Object.assign(present(dish), {
@@ -253,7 +326,7 @@ async function copyDishes(ctx, { bookId, toBookId, dishIds, after }) {
       skipped += 1;
       continue;
     }
-    await copyDish(dish, to, await ensureCategory(catName[dish.categoryId]));
+    await copyDish(ctx, dish, to, await ensureCategory(catName[dish.categoryId]));
     names[dish.name] = true;
     copied += 1;
   }
@@ -271,16 +344,20 @@ function filesOf(name, doc) {
 
 // 先删照片和记录，最后删这本：中途超时了再调一次接着删
 async function removeBook(book) {
+  await history.flushHistoryPhotos(book);
   const where = scopeOf(book);
   const lists = await Promise.all(DATA.map((name) => fetchAll(name, where)));
-  const wishes = await findOne("plans", planId(book, "wishes"));
-  const files = [];
+  const [wishes, copies] = await Promise.all([
+    findOne("plans", planId(book, "wishes")), findOne("plans", photos.copiesId(book._id)),
+  ]);
+  const files = copies ? copies.files.slice() : [];
   lists.forEach((docs, i) => docs.forEach((d) => files.push(...filesOf(DATA[i], d))));
   Object.keys((wishes && wishes.items) || {}).forEach((k) => files.push(wishes.items[k].photo, wishes.items[k].photoThumb));
-  await photos.removeAll(files.filter((id) => photos.bookOf(id) === book._id));
+  await photos.removeAll(files.filter((id) => photos.bookOf(id) === book._id), { strict: true });
+  const planIds = PLAN_KINDS.map((kind) => planId(book, kind)).concat(history.cleanupId(book._id), photos.copiesId(book._id));
   await Promise.all(
     DATA.map((name, i) => (lists[i].length ? db.collection(name).where(where).remove() : null)).concat(
-      PLAN_KINDS.map((kind) => db.collection("plans").doc(planId(book, kind)).remove().catch((err) => {
+      planIds.map((id) => db.collection("plans").doc(id).remove().catch((err) => {
         if (!isCollectionMissing(err)) throw err;
       }))
     )

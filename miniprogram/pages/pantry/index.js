@@ -4,6 +4,27 @@ const dishService = require("../../services/dish");
 const pantryService = require("../../services/pantry");
 const ui = require("../../utils/ui");
 
+// 括号内的空格和逗号属于规格，例如「牛奶（全脂，UHT）」。
+function splitNames(input) {
+  const names = [];
+  const tokens = /[（）()]|[，,、；;]+|\s+/g;
+  let depth = 0;
+  let start = 0;
+  let token;
+  while ((token = tokens.exec(input))) {
+    const text = token[0];
+    if (text === "(" || text === "（") depth += 1;
+    else if (text === ")" || text === "）") depth = Math.max(0, depth - 1);
+    else if (depth === 0) {
+      if (/\s/.test(text) && /[（(]/.test(input.charAt(tokens.lastIndex))) continue;
+      names.push(input.slice(start, token.index).trim());
+      start = tokens.lastIndex;
+    }
+  }
+  names.push(input.slice(start).trim());
+  return names.filter(Boolean);
+}
+
 Page({
   data: {
     inStock: [], // [{ key, name }]
@@ -34,7 +55,7 @@ Page({
 
   // 可以一次写好几样，用空格或逗号隔开
   onAdd() {
-    const names = this.data.input.split(/[，,、；;\s]+/).filter(Boolean);
+    const names = splitNames(this.data.input);
     if (!names.length) {
       ui.toast("写个名字，比如：生抽");
       return;

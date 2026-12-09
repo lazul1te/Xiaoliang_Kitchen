@@ -95,4 +95,4 @@ function mealTicket(meal, logs, names) {
   };
 }
 
-module.exports = { normalizeMeal, itemsForMeal, mealCard, mealTicket };
+module.exports = { normalizeMeal, mealEntries, itemsForMeal, mealCard, mealTicket };

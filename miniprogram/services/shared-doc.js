@@ -84,8 +84,8 @@ function createSharedDoc({ id, cacheKey, label, normalize, onChange }) {
       .then(() => {
         const bookId = book.currentId();
         return db.findOne(COLLECTION, id, bookId).then((doc) => {
-          if (syncing === task) syncing = null;
-          if (bookId !== book.currentId()) return false; // 这期间换了一本
+          if (syncing !== task || bookId !== book.currentId()) return false;
+          syncing = null;
           if (writes !== startWrites) return sync();
           load();
           const next = normalize(doc);

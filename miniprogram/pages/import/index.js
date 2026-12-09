@@ -80,12 +80,12 @@ Page({
       });
       const { added, skipped, logsAdded, logsError, ...report } = result;
       report.sections = report.sections.filter((row) => row.written || row.skipped || row.failed || row.message);
-      const canRetry = report.sections.some((row) => row.failed || (row.key === "plan" && row.message));
+      const canRetry = report.uncheckedPhotos > 0 || report.unavailablePhotos > 0 || report.sections.some((row) => row.failed || (row.key === "plan" && row.message));
       this.setData({ status: "done", result: { added, skipped, logsAdded, logsError }, report, canRetry });
       const logs = report.sections.find((row) => row.key === "logs");
       if (added && logs && logs.failed && !logs.written) {
         ui.alert("菜谱导进来了，做菜记录没导进去", logs.message);
-      } else if (this.data.file.dishCount && !canRetry && !report.unavailablePhotos && !report.uncheckedPhotos && !report.sections.some((row) => row.written)) {
+      } else if (this.data.file.dishCount && !canRetry && !report.sections.some((row) => row.written)) {
         ui.toast("这些菜都已经有了");
       }
     } catch (err) {

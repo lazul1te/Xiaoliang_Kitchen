@@ -3,19 +3,43 @@
 // - 库存里有的 → 「家里有」，本次仍要买或库存用完了的 → 放进「要买的」
 // - 调料、库存里又没记录的 → 单独一组，点「有」加进库存，以后就不再提醒
 
-// 去掉括号里的说明，「口蘑（可选）」→「口蘑」，用来和库存对名字
+const OPTIONAL_NOTE = /^(?:可选|可不放|可不加|可省略|备用)$/;
+const PREP_NOTE = /^(?:洗净|沥干|擦干|焯水|解冻|切(?:成)?(?:薄片|厚片|片|丝|条|段|小块|块|小丁|丁|末|碎)|剁碎|拍碎)(?:备用)?$/;
+
+// 「全脂，备用」只保留「全脂」。保留未识别的描述，以免合并不同规格。
+function qualifierOf(text) {
+  return text.split(/[，,、；;]/)
+    .map((part) => part.trim())
+    .filter((part) => part && !OPTIONAL_NOTE.test(part) && !PREP_NOTE.test(part))
+    .join("，");
+}
+
+// 用同一个名字合并食材并对比库存。带嵌套括号的描述整体保留。
 function baseName(name) {
+  let depth = 0;
   return String(name || "")
-    .replace(/[（(][^）)]*[）)]/g, "")
+    .replace(/\(/g, "（")
+    .replace(/\)/g, "）")
+    .replace(/(\s*)（([^（）]*)）|[（）]|\s+/g, (match, spaces, text) => {
+      if (text !== undefined) {
+        if (depth > 0) return match;
+        const qualifier = qualifierOf(text);
+        return qualifier ? `（${qualifier}）` : spaces;
+      }
+      if (match === "（") depth += 1;
+      if (match === "）") depth = Math.max(0, depth - 1);
+      return match;
+    })
     .trim();
 }
 
-// 名字 → 一个固定的短 key，用来记「买到了没有」、对库存
+// 普通食材沿用旧键。有规格的食材用 i0 开头，避免套用旧版泛称的库存和勾选。
 function keyOf(name) {
   const s = baseName(name);
   let h = 5381;
   for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0;
-  return `i${(h >>> 0).toString(36)}`;
+  const prefix = /[（）]/.test(s) ? "i0" : "i";
+  return prefix + (h >>> 0).toString(36);
 }
 
 // "3" → 3，"1.5" → 1.5，"1/2" → 0.5；「适量」「少许」之类返回 null

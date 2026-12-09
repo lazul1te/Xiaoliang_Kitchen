@@ -1,8 +1,9 @@
 // 一起做的进度：只存在这台手机上（不传云上，每本小本本各存一份），退出了、微信被关了，回来能接着做。开饭记下来以后清掉。
 //   dishIds  一起做的菜（按建议的先后）
+//   entries  { 菜品id: { dish, qty } }   开始做时的原料、步骤和份数
 //   tab      正在看哪个："prep" 备菜，或者菜品 id
 //   pos      { 菜品id: 第几步 }
-//   done     { 菜品id: true }   做好了的
+//   done     { 菜品id: 份数 }   已做好的份数
 //   prep     { 原料key: true }  备好了的
 //   timers   { "菜品id:第几步": { remaining, running, endAt } }   按结束时间算，回来补算
 const storage = require("../utils/storage");
@@ -13,15 +14,22 @@ const KEY = "cook_session";
 function sessionAt(key) {
   const s = storage.get(key);
   if (!s || !Array.isArray(s.dishIds)) return null;
+  const done = {};
+  for (const [id, qty] of Object.entries(s.done || {})) {
+    // 旧版只记是否做好。先按一份恢复，开饭时可以核对调整。
+    if (qty === true) done[id] = 1;
+    else if (Number.isSafeInteger(qty) && qty > 0) done[id] = qty;
+  }
   return {
     orderId: s.orderId || "",
     dishIds: s.dishIds,
+    entries: s.entries || {},
     tab: s.tab || "prep",
     pos: s.pos || {},
-    done: s.done || {},
+    done,
     prep: s.prep || {},
     timers: s.timers || {},
-    startedAt: s.startedAt || Date.now(),
+    startedAt: Number(s.startedAt) || 0,
   };
 }
 

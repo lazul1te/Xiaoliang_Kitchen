@@ -137,8 +137,9 @@ Page({
   },
 
   async onReject(e) {
-    const ok = await ui.confirm({ title: "不同意？", content: `「${e.currentTarget.dataset.name}」不能加入这本，TA 会收到通知`, confirmText: "不同意" });
-    if (ok) await this.run("正在处理", () => bookService.reject(this.bookId, e.currentTarget.dataset.id));
+    const { id, name } = e.currentTarget.dataset;
+    const ok = await ui.confirm({ title: "不同意？", content: `「${name}」不能加入这本，TA 会收到通知`, confirmText: "不同意" });
+    if (ok) await this.run("正在处理", () => bookService.reject(this.bookId, id));
   },
 
   // ---------- 成员 ----------

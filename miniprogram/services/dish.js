@@ -1,5 +1,6 @@
 // 菜品的增删改查，页面只调这里。数据存在云数据库的 dishes 集合（每条记着是哪本小本本的），照片存在云存储。
 const cloud = require("./cloud");
+const api = require("./api");
 const db = require("./db");
 const store = require("./store");
 const bookService = require("./book");
@@ -82,11 +83,12 @@ function conflictError() {
 // options.force：别人改过也直接覆盖
 async function saveDish(input, options = {}) {
   await store.ensureLoaded();
-  const col = db.collection(COLLECTION);
+  const bookId = bookService.currentId();
+  const col = db.collection(COLLECTION, bookId);
   let old = null;
   if (input._id) {
     // 保存前先看看云上这道菜还在不在、有没有被别人（或者自己在另一台手机上）改过
-    const remote = await db.findOne(COLLECTION, input._id);
+    const remote = await db.findOne(COLLECTION, input._id, bookId);
     if (!remote) {
       store.sync().catch(() => {});
       throw new Error(bookService.isShared() ? "这道菜已经被删掉了，可能是家人刚删的" : "这道菜已经被删掉了");
@@ -104,20 +106,22 @@ async function saveDish(input, options = {}) {
   const uploaded = [];
   try {
     if (dish.cover && !imageService.isCloudFile(dish.cover)) {
-      const files = await imageService.uploadCover(dish.cover);
+      const files = await imageService.uploadCover(dish.cover, "covers", bookId);
       uploaded.push(files.cover, files.thumb);
       dish.cover = files.cover;
       dish.coverThumb = files.thumb;
     } else if (!dish.cover) {
       dish.coverThumb = "";
     }
-    await Promise.all(
+    const stepUploads = await Promise.allSettled(
       dish.steps.map(async (step) => {
         if (!step.image || imageService.isCloudFile(step.image)) return;
-        step.image = await imageService.uploadPhoto(step.image);
+        step.image = await imageService.uploadPhoto(step.image, bookId);
         uploaded.push(step.image);
       })
     );
+    const failedUpload = stepUploads.find((result) => result.status === "rejected");
+    if (failedUpload) throw failedUpload.reason;
     if (old) {
       const doc = toDoc(dish);
       // 数组字段明确地整个替换，保证删掉的原料、步骤不会留在旧记录里
@@ -132,35 +136,38 @@ async function saveDish(input, options = {}) {
       dish._id = res._id;
     }
   } catch (err) {
-    imageService.remove(uploaded);
-    throw cloud.explain(err);
+    const error = cloud.explain(err);
+    if (!["NETWORK", "TIMEOUT", "SERVER"].includes(error.code)) imageService.remove(uploaded, bookId);
+    throw error;
   }
   if (old) {
     const keep = filesOf(dish);
-    imageService.remove(filesOf(old).filter((f) => keep.indexOf(f) < 0));
+    imageService.remove(filesOf(old).filter((f) => keep.indexOf(f) < 0), bookId);
   }
-  store.putDish(dish);
+  if (bookId === bookService.currentId()) store.putDish(dish);
   return dish;
 }
 
 async function removeDish(id) {
   await store.ensureLoaded();
+  const bookId = bookService.currentId();
   const old = store.getDish(id);
   let res;
   try {
-    res = await db.collection(COLLECTION).doc(id).remove();
+    res = await db.collection(COLLECTION, bookId).doc(id).remove();
   } catch (err) {
     throw cloud.explain(err);
   }
   if (res.stats && res.stats.removed === 0) {
     // 没删掉：家人已经删了，那就算删好了
-    await store.sync().catch(() => {});
-    if (store.getDish(id)) throw cloud.notWritten();
-  } else {
+    if (bookId === bookService.currentId()) await store.sync().catch(() => {});
+    if (await db.findOne(COLLECTION, id, bookId)) throw cloud.notWritten();
+  } else if (bookId === bookService.currentId()) {
     store.removeDish(id);
   }
-  planService.drop(id);
-  if (old) imageService.remove(filesOf(old));
+  if (old) imageService.remove(filesOf(old), bookId);
+  if (bookId === bookService.currentId()) planService.drop(id);
+  else await api.call("editBasket", { bookId, operation: "drop", ids: [id] }).catch(() => {});
 }
 
 // 欢迎页上点「放几道示例菜」：补齐示例用到的分类，再存进 11 道示例菜（带 sample 标记）
@@ -203,26 +210,28 @@ async function importSamples() {
 // 删除这本里的全部示例菜（「我的」页里用），这本里的人都看不到了。自己加的菜、改过的示例菜不会删
 async function removeSamples() {
   await store.ensureLoaded();
+  const bookId = bookService.currentId();
   const list = store.listDishes().filter((d) => d.sample);
-  const col = db.collection(COLLECTION);
-  let results;
+  const col = db.collection(COLLECTION, bookId);
+  let removed;
   try {
-    results = await Promise.all(list.map((d) => col.doc(d._id).remove()));
+    removed = await Promise.all(list.map(async (dish) => {
+      const result = await col.doc(dish._id).remove();
+      if (result.stats && result.stats.removed === 0) return !(await db.findOne(COLLECTION, dish._id, bookId));
+      return true;
+    }));
   } catch (err) {
-    store.sync().catch(() => {});
+    if (bookId === bookService.currentId()) store.sync().catch(() => {});
     throw cloud.explain(err);
   }
-  const missed = results.some((res) => res.stats && res.stats.removed === 0);
-  list.forEach((d, i) => {
-    if (!(results[i].stats && results[i].stats.removed === 0)) store.removeDish(d._id);
-  });
-  if (missed) await store.sync().catch(() => {});
-  list.forEach((d) => {
-    if (store.getDish(d._id)) return;
-    planService.drop(d._id);
-    imageService.remove(filesOf(d));
-  });
-  if (list.some((d) => store.getDish(d._id))) throw cloud.notWritten();
+  const deleted = list.filter((_, index) => removed[index]);
+  const ids = deleted.map((dish) => dish._id);
+  if (bookId === bookService.currentId()) {
+    for (const id of ids) store.removeDish(id);
+    planService.dropMany(ids);
+  } else if (ids.length) await api.call("editBasket", { bookId, operation: "drop", ids }).catch(() => {});
+  for (const dish of deleted) imageService.remove(filesOf(dish), bookId);
+  if (deleted.length !== list.length) throw cloud.notWritten();
   return list.length;
 }
 

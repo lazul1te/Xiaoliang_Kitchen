@@ -60,14 +60,18 @@ const collectionMissing = (name) =>
 // 记录里的一个字段，支持 "members.xxx" 这种点路径
 const getPath = (row, pathStr) => pathStr.split(".").reduce((o, k) => (o === undefined || o === null ? undefined : o[k]), row);
 
-// 查询条件：字段等于某个值（数组字段是包含这个值）、_.exists(true/false)、_.or([条件, ...])
+// 查询条件：字段比较、存在性以及 AND / OR
 function matches(row, cond) {
   if (!cond) return true;
+  if (cond.__op === "and") return cond.value.every((c) => matches(row, c));
   if (cond.__op === "or") return cond.value.some((c) => matches(row, c));
   return Object.keys(cond).every((k) => {
     const want = cond[k];
     const v = getPath(row, k);
     if (want && want.__op === "exists") return want.value ? v !== undefined : v === undefined;
+    if (want && want.__op === "gt") return v > want.value;
+    if (want && want.__op === "in") return want.value.includes(v);
+    if (want && want.__op === "elemMatch") return Array.isArray(v) && v.some((item) => item && matches(item, want.value));
     if (want && typeof want === "object") throw new Error(`假数据库不认识的查询条件：${JSON.stringify(want)}`);
     return Array.isArray(v) ? v.includes(want) : v === want;
   });
@@ -167,10 +171,16 @@ function serverQuery(name, opts, database) {
   };
 }
 
+let failDocumentWrite = null;
 function serverCollection(name, database = cloudDB) {
+  const checkWrite = (operation, id) => {
+    const failure = failDocumentWrite && failDocumentWrite(name, operation, id);
+    if (failure) throw failure instanceof Error ? failure : permissionDenied();
+  };
   const findRow = (id) => serverRows(name, database).find((r) => r._id === id);
   return Object.assign(serverQuery(name, { skip: 0, limit: 100, orders: [] }, database), {
     add: async ({ data }) => {
+      checkWrite("add", data._id);
       if ("_openid" in data) throw new Error("云函数 add() 的 data 里不该有 _openid");
       if ("_id" in data && !data._id) throw new Error("add() 的 _id 不能是空的");
       const rows = serverRows(name, database);
@@ -184,6 +194,7 @@ function serverCollection(name, database = cloudDB) {
     doc: (id) => ({
       get: async () => ({ data: clone(findRow(id) || null) }),
       set: async ({ data }) => {
+        checkWrite("set", id);
         const rows = serverRows(name, database);
         const old = findRow(id);
         const doc = Object.assign(clone(data), { _id: id });
@@ -192,12 +203,14 @@ function serverCollection(name, database = cloudDB) {
         return { stats: { updated: old ? 1 : 0, created: old ? 0 : 1 } };
       },
       update: async ({ data }) => {
+        checkWrite("update", id);
         const row = findRow(id);
         if (!row) return { stats: { updated: 0 } };
         applyData(row, data);
         return { stats: { updated: 1 } };
       },
       remove: async () => {
+        checkWrite("remove", id);
         const rows = serverRows(name, database);
         const row = findRow(id);
         if (!row) return { stats: { removed: 0 } };
@@ -209,7 +222,13 @@ function serverCollection(name, database = cloudDB) {
 }
 
 let transactions = Promise.resolve();
+let beforeNextTransaction;
 function runServerTransaction(task) {
+  if (beforeNextTransaction) {
+    const wait = beforeNextTransaction;
+    beforeNextTransaction = null;
+    return wait().then(() => runServerTransaction(task));
+  }
   const done = transactions.then(async () => {
     for (let attempt = 0; attempt < 5; attempt++) {
       const before = clone(cloudDB);
@@ -472,11 +491,16 @@ global.wx.cloud.downloadFile = async ({ fileID }) => {
 // 云函数端的 wx-server-sdk：管理员身份，不受数据库、存储权限限制
 let tempUrlSeq = 0;
 let serverUser = ""; // 正在调云函数的是谁（微信自动带上的 OPENID）
+const fileDeleteFailures = new Set();
 const serverCommand = {
   set: (value) => ({ __op: "set", value }),
   inc: (value) => ({ __op: "inc", value }),
   remove: () => ({ __op: "remove" }),
   exists: (value) => ({ __op: "exists", value }),
+  gt: (value) => ({ __op: "gt", value }),
+  in: (value) => ({ __op: "in", value }),
+  elemMatch: (value) => ({ __op: "elemMatch", value }),
+  and: (value) => ({ __op: "and", value }),
   or: (value) => ({ __op: "or", value }),
 };
 const fakeServerSdk = {
@@ -503,9 +527,10 @@ const fakeServerSdk = {
   }),
   deleteFile: async ({ fileList }) => ({
     fileList: fileList.map((fileID) => {
+      if (fileDeleteFailures.has(fileID)) return { fileID, status: -503001, errMsg: "STORAGE_REQUEST_FAIL" };
       const had = !!cloudFiles[fileID];
       delete cloudFiles[fileID];
-      return { fileID, status: had ? 0 : -1 };
+      return { fileID, status: had ? 0 : -503003 };
     }),
   }),
   downloadFile: async ({ fileID }) => {
@@ -572,6 +597,15 @@ async function callAs(user, data) {
   await Promise.resolve();
   serverUser = user;
   return clone(await require(apiFunctionFile).main(clone(data), {}));
+}
+
+async function pendingRequestId(bookId, name, owner = "me") {
+  const result = await callAs(owner, { action: "books" });
+  assert.ok(result.ok, JSON.stringify(result));
+  const book = result.data.books.find((row) => row._id === bookId);
+  const request = book && book.requests.find((row) => row.name === name);
+  assert.ok(request, `找不到「${name}」的申请`);
+  return request.id;
 }
 // 这个地址在当前这台手机上能不能显示出来
 const imageLoads = (url) => {
@@ -1009,6 +1043,28 @@ async function smoke() {
   );
   assert.deepStrictEqual(show(mixed.buy), ["糖 2勺", "面 100克 + 3碗 + 少许"]);
   ok(`买菜清单合并：${show(list.buy).slice(0, 3).join("、")}…`);
+
+  const fullMilk = keyOf("牛奶（全脂）");
+  const skimMilk = keyOf("牛奶（脱脂）");
+  assert.strictEqual(keyOf(" 牛奶 (全脂，备用) "), fullMilk);
+  assert.strictEqual(keyOf("牛奶 (全脂, UHT)"), keyOf("牛奶（全脂，UHT）"));
+  assert.strictEqual(keyOf("葱（洗净，切段）"), keyOf("葱"));
+  const withVariants = buildShoppingList(
+    [{ dish: normalizeDish({ name: "牛奶用量", ingredients: [
+      { name: "牛奶", amount: "50", unit: "毫升" },
+      { name: "牛奶（全脂）", amount: "150", unit: "毫升" },
+      { name: "牛奶（全脂，备用）", amount: "50", unit: "毫升" },
+      { name: "牛奶（脱脂）", amount: "100", unit: "毫升" },
+    ] }), qty: 1 }],
+    { [keyOf("牛奶")]: true, [fullMilk]: { amounts: [{ unit: "毫升", amount: 100 }], texts: [] } },
+    {},
+    { [keyOf("牛奶")]: { inStock: true }, [skimMilk]: { inStock: true } }
+  );
+  assert.deepStrictEqual(withVariants.stocked.map((row) => [row.key, row.checked]), [[keyOf("牛奶"), true], [skimMilk, false]]);
+  assert.deepStrictEqual(withVariants.buy.map((row) => [row.key, row.name, row.amountText, row.boughtText, row.remainingText]), [
+    [fullMilk, "牛奶（全脂）", "200毫升", "100毫升", "100毫升"],
+  ]);
+  ok("买菜清单：不同规格分别计算，兼容原有食材勾选和库存");
 
   // ---- 我的手机，第一次打开：云上集合是空的 → 欢迎页 ----
   cloudDB.categories = [];
@@ -1557,7 +1613,8 @@ async function smoke() {
   le3.onStarTap(ev({ value: 3 })); // 再点一下同一颗星 = 不打分
   le3.onInput(ev({ field: "note" }, { value: "第一次做，有点咸" }));
   await le3.onSave();
-  assert.deepStrictEqual([logB.rating, logB.note, (await dishNow("番茄炒蛋")).cookCount], [0, "第一次做，有点咸", 2]);
+  const savedLogB = cloudDB.cook_logs.find((log) => log._id === logB._id);
+  assert.deepStrictEqual([savedLogB.rating, savedLogB.note, (await dishNow("番茄炒蛋")).cookCount], [0, "第一次做，有点咸", 2]);
   const le4 = newPage("pages/log-edit/index");
   await le4.onLoad({ id: logB._id });
   modalAnswers.push({ confirm: true });
@@ -2005,6 +2062,14 @@ async function smoke() {
   await flush();
   assert.strictEqual(pantryPage.data.inStock.length, 19);
   assert.strictEqual(Object.keys(sharedDoc("pantry").items).length, 19, "库存存到云上");
+  pantryPage.onInput({ detail: { value: "牛奶（全脂，UHT） 牛奶 (脱脂，无糖)" } });
+  pantryPage.onAdd();
+  await flush();
+  for (const name of ["牛奶（全脂，UHT）", "牛奶（脱脂，无糖）"]) {
+    assert.strictEqual(sharedDoc("pantry").items[keyOf(name)].name, name, "批量添加保留括号内的规格");
+    svc("pantry").remove(keyOf(name));
+  }
+  await flush();
 
   await clearPlan();
   svc("plan").add(idOf("莴笋炒肉"));
@@ -2880,14 +2945,14 @@ async function smoke() {
   await mealLogEdit.onSave();
   await flush();
   const lettuceSaved = cloudDB.cook_logs.find((l) => l._id === lettuceLog._id);
-  assert.deepStrictEqual([lettuceSaved.note, lettuceSaved.photo], ["莴笋切薄一点", ""], "心得存在这条上，照片还用整桌的");
+  assert.deepStrictEqual([lettuceSaved.note, lettuceSaved.photo || ""], ["莴笋切薄一点", ""], "心得存在这条上，照片还用整桌的");
   const wingsLog = cloudDB.cook_logs.find((l) => l.mealId === meal1._id && l.dishId === WINGS);
   const wingsEdit = newPage("pages/log-edit/index");
   await wingsEdit.onLoad({ id: wingsLog._id });
   await wingsEdit.onSave();
   await flush();
   const wingsSaved = cloudDB.cook_logs.find((l) => l._id === wingsLog._id);
-  assert.deepStrictEqual([wingsSaved.note, wingsSaved.photo], ["", ""], "照片、心得没动就还跟着这一顿");
+  assert.deepStrictEqual([wingsSaved.note || "", wingsSaved.photo || ""], ["", ""], "照片、心得没动就还跟着这一顿");
   assert.ok(cloudFiles[meal1e.photo], "整桌照片还在");
   logsM.onHide();
   logsM.onShow();
@@ -3259,9 +3324,10 @@ async function smoke() {
   for (let i = 1; i <= 4; i++) await svc("book").create(`第 ${i} 本`, "小三");
   await assert.rejects(svc("book").create("第 5 本", "小三"), (e) => e.code === "LIMIT" && /最多加 5 本家庭本本/.test(e.message));
   await assert.rejects(svc("book").requestJoin(familyCode2, "小三"), (e) => e.code === "LIMIT");
-  const lateApprove = await callAs("me", { action: "approve", bookId: testBookId, memberId: memberKeyOf(testBookId, "third") });
+  const lateRequestId = await pendingRequestId(testBookId, "小三");
+  const lateApprove = await callAs("me", { action: "approve", bookId: testBookId, memberId: lateRequestId });
   assert.deepStrictEqual([lateApprove.ok, lateApprove.error.code, lateApprove.error.message], [false, "LIMIT", "TA 已经加了 5 本家庭本本，加不进来了"]);
-  await callAs("me", { action: "reject", bookId: testBookId, memberId: memberKeyOf(testBookId, "third") });
+  await callAs("me", { action: "reject", bookId: testBookId, memberId: lateRequestId });
   const thirdNew = newPage("pages/book-new/index");
   thirdNew.onLoad();
   await flush();
@@ -3556,22 +3622,26 @@ async function smoke() {
   ok("两台手机同时第一次打开也只建一本；新装的没有旧数据就不建");
 }
 
-async function sharedWorkflowRegression() {
+function resetWorkflowFixtures() {
   Object.keys(cloudDB).forEach((name) => delete cloudDB[name]);
   Object.values(devices).forEach((device) => Object.keys(device).forEach((key) => delete device[key]));
   ["users", "books", "categories", "dishes", "plans", "meals", "cook_logs"].forEach((name) => { cloudDB[name] = []; });
   launchApp("me");
+}
+
+async function sharedWorkflowRegression() {
+  resetWorkflowFixtures();
   const books = svc("book");
   await books.ready();
   testBookId = await books.create("共享流程回归", "甲");
   books.switchTo(testBookId);
   const joined = await callAs("partner", { action: "requestJoin", code: books.current().code, myName: "乙" });
   assert.ok(joined.ok);
-  await books.approve(testBookId, memberKeyOf(testBookId, "partner"));
+  await books.approve(testBookId, await pendingRequestId(testBookId, "乙"));
   const dish = await svc("dish").saveDish({
     name: "番茄炒蛋",
     ingredients: [{ name: "番茄", amount: "2", unit: "个" }, { name: "番茄（可选）", amount: "1", unit: "个" }],
-    steps: [{ text: "炒鸡蛋", timer: 600 }],
+    steps: [{ text: "炒鸡蛋", timer: 600, image: "http://tmp/earlier-step.jpg" }, { text: "拌番茄", timer: 30 }],
   });
   const ownPlan = svc("plan");
   ownPlan.add(dish._id);
@@ -3627,6 +3697,16 @@ async function sharedWorkflowRegression() {
   assert.strictEqual(cloudDB.cook_logs.length, 1);
   assert.deepStrictEqual(planItems(), { [dish._id]: 1 }, "家人新加的一份留在菜篮");
   assert.strictEqual(lastCall("modal")[1], "暂未确认开饭");
+  const legacyCalls = [
+    { action: "add", collection: "cook_logs", data: { _id: "old-log-1", dishId: dish._id, mealId: "old-meal" } },
+    { action: "add", collection: "meals", data: { _id: "old-meal", no: firstOrder.no } },
+    { action: "update", collection: "plans", id: "current", data: { order: { $op: "remove" } } },
+  ];
+  for (const call of legacyCalls) {
+    const result = await callAs("partner", Object.assign({ bookId: testBookId }, call));
+    assert.deepStrictEqual([result.ok, result.error.code], [false, "UPDATE_REQUIRED"]);
+  }
+  assert.deepStrictEqual([cloudDB.meals.length, cloudDB.cook_logs.length], [1, 1], "旧版写入不能留下重复或半顿记录");
   currentUser = "partner";
   await second.onSave();
   currentUser = "me";
@@ -3637,12 +3717,58 @@ async function sharedWorkflowRegression() {
 
   await ownPlan.sync();
   await ownPlan.placeOrder(firstOrder);
+  const preparedOrder = ownPlan.getOrder();
+  const prepared = newPage("pages/cook/index");
+  await prepared.onLoad({ dish: dish._id });
+  assert.strictEqual(prepared.data.dish.qty, 1);
+  prepared.onDishDone();
+  prepared.onHide();
+  const savedSession = cacheOf("cook_session");
+  assert.strictEqual(savedSession.done[dish._id], 1);
+  const legacySession = clone(savedSession);
+  delete legacySession.entries;
+  legacySession.done[dish._id] = true;
+  wx.setStorageSync(`dev_cook_session@${testBookId}`, legacySession);
+  assert.strictEqual(svc("cook-session").load(preparedOrder).done[dish._id], 1, "旧版只记已完成的进度按一份恢复");
+  wx.setStorageSync(`dev_cook_session@${testBookId}`, savedSession);
+  currentUser = "partner";
+  await partnerPlan.sync();
+  partnerPlan.add(dish._id);
+  await partnerPlan.sync();
+  currentUser = "me";
+  const preparedMeal = newPage("pages/meal/index");
+  await preparedMeal.onLoad({ from: "cook", orderId: preparedOrder.id });
+  assert.deepStrictEqual([preparedMeal.data.dishes[0].qty, preparedMeal.data.dishes[0].availableQty], [1, 2]);
+  preparedMeal.onChangeQty(ev({ i: 0, delta: 1 }));
+  assert.strictEqual(preparedMeal.data.dishes[0].qty, 2);
+  preparedMeal.onChangeQty(ev({ i: 0, delta: -1 }));
+  await preparedMeal.onSave();
+  const cookedPortions = cloudDB.meals.find((row) => row.no === preparedOrder.no);
+  assert.strictEqual(cookedPortions.items[0].qty, 1, "打开开饭页之前追加的份数也不能当成已经做完");
+  assert.deepStrictEqual(planItems(), { [dish._id]: 1 });
+  ok("从做菜页开饭：先做完一份，家人随后再点一份，结算时记录一份并保留另一份");
+
+  await ownPlan.sync();
+  await ownPlan.placeOrder(firstOrder);
   const laterOrder = ownPlan.getOrder();
   const cooking = newPage("pages/cook/index");
   await cooking.onLoad({ dish: dish._id });
   cooking.onTimerMain(ev({ i: 0 }));
-  cooking.onDishDone();
   cooking.onHide();
+  const recipe = await svc("dish").getDish(dish._id);
+  const updatedRecipe = await svc("dish").saveDish(Object.assign({}, recipe, {
+    steps: [recipe.steps[1], Object.assign({}, recipe.steps[0], { image: "http://tmp/replacement-step.jpg" })],
+  }), { baseUpdatedAt: recipe.updatedAt });
+  const sameOrder = newPage("pages/cook/index");
+  try {
+    await sameOrder.onLoad({ dish: dish._id });
+    const running = sameOrder.data.steps.find((step) => step.timerState === "running");
+    assert.ok(running && running.text === "炒鸡蛋", "菜谱换序后不能把计时挂到另一道步骤上");
+    assert.strictEqual(running.image, updatedRecipe.steps[1].image, "原计时步骤使用家人换过的照片");
+    sameOrder.onDishDone();
+  } finally {
+    sameOrder.onHide();
+  }
   currentUser = "partner";
   await partnerPlan.sync();
   await partnerPlan.cancelOrder();
@@ -3690,7 +3816,16 @@ async function sharedWorkflowRegression() {
   const bothLeavingId = await svc("book").create("同时退出回归", "甲");
   const invite = svc("book").get(bothLeavingId);
   assert.ok((await callAs("partner", { action: "requestJoin", code: invite.code, myName: "乙" })).ok);
-  await svc("book").approve(bothLeavingId, memberKeyOf(bothLeavingId, "partner"));
+  const firstRequestId = await pendingRequestId(bothLeavingId, "乙");
+  assert.ok((await callAs("partner", { action: "cancelRequest", bookId: bothLeavingId })).ok);
+  assert.ok((await callAs("partner", { action: "requestJoin", code: invite.code, myName: "乙新" })).ok);
+  const newRequestId = await pendingRequestId(bothLeavingId, "乙新");
+  assert.notStrictEqual(firstRequestId, newRequestId, "撤回重提会得到新的申请 ID");
+  for (const action of ["approve", "reject"]) {
+    const stale = await callAs("me", { action, bookId: bothLeavingId, memberId: firstRequestId });
+    assert.deepStrictEqual([stale.ok, stale.error.code], [false, "GONE"]);
+  }
+  await svc("book").approve(bothLeavingId, newRequestId);
   const simultaneous = await Promise.all(["me", "partner"].map((user) =>
     callAs(user, { action: "exitBook", intent: "leave", bookId: bothLeavingId })
   ));
@@ -3766,6 +3901,20 @@ async function backupRecoveryRegression() {
   assert.ok(firstPage.ok && firstPage.data.cursor && firstPage.data.cursor.c === 1);
   assert.ok(firstPage.data.dishes.length > 0 && firstPage.data.dishes.length < 100, "菜谱窗口到体积上限时分页");
   assert.strictEqual(firstPage.data.cook_logs.length, 0);
+  const beforeCursor = firstPage.data.dishes[0]._id;
+  const immediatelyAfterCursor = cloudDB.dishes
+    .filter((row) => row.bookId === targetId && row._id > firstPage.data.cursor.afterId)
+    .map((row) => row._id)
+    .sort()[0];
+  const index = cloudDB.dishes.findIndex((row) => row._id === beforeCursor);
+  const [removed] = cloudDB.dishes.splice(index, 1);
+  try {
+    const next = await callAs("me", { action: "load", bookId: targetId, cursor: firstPage.data.cursor });
+    assert.ok(next.ok);
+    assert.strictEqual(next.data.dishes[0]._id, immediatelyAfterCursor, "读下一页时，前页有一条删掉也不能跳过后面的菜");
+  } finally {
+    cloudDB.dishes.splice(index, 0, removed);
+  }
   const complete = await svc("db").loadBook(targetId);
   assert.deepStrictEqual(complete.dishes.map((row) => row._id).sort(), dishIds.concat(logs[0].dishId).sort());
   assert.deepStrictEqual(complete.cook_logs.map((row) => row._id).sort(), logIds.concat(logs[0]._id).sort());
@@ -3773,10 +3922,438 @@ async function backupRecoveryRegression() {
   ok("加载小本本：记录条数和体积跨过分页边界时，所有集合都能完整读回");
 }
 
+async function backupIntegrityRegression() {
+  resetWorkflowFixtures();
+  const owner = svc("book");
+  await owner.ready();
+  const sourceCover = `cloud://test-env.1234/books/${owner.personalId()}/covers/restore-source.jpg`;
+  cloudFiles[sourceCover] = { owner: "me", path: "http://tmp/restore-source.jpg", content: "original-photo" };
+  cloudDB.dishes.push({ _id: "source-photo-owner", bookId: owner.personalId(), name: "源菜谱", cover: sourceCover, createdAt: Date.now() });
+  const bookId = await owner.create("备份完整性回归", "甲");
+  owner.switchTo(bookId);
+  await svc("store").ensureLoaded();
+  const importerA = svc("import");
+  launchApp("me");
+  await svc("book").ready();
+  svc("book").switchTo(bookId);
+  const importerB = svc("import");
+  const cookedAt = Date.now();
+  const date = require(path.join(root, "utils/log")).dateValue(cookedAt);
+  const records = [
+    { dishId: "source-recipe", dishName: "备份里的菜", qty: 1 },
+    { dishId: "source-recipe", dishName: "备份里的菜", qty: 2 },
+    { dishId: "removed-recipe", dishName: "已删菜谱的菜", qty: 3 },
+  ];
+  const archive = {
+    app: "nashoucai-xiaobenben", format: 1, exportedAt: cookedAt, bookName: "来源本",
+    categories: [{ _id: "category-backup", name: "保留的分类" }],
+    dishes: [{ _id: "source-recipe", name: "备份里的菜", categoryId: "category-backup", cover: sourceCover }],
+    meals: records.map((item, index) => ({
+      _id: `source-meal-${index}`, date, createdAt: cookedAt + index, meal: "晚饭", no: index + 1, items: [item],
+    })),
+    logs: records.map((item, index) => ({
+      _id: `source-log-${index}`, dishId: item.dishId, dishName: item.dishName,
+      cookedAt, mealId: `source-meal-${index}`, mealQty: item.qty,
+    })),
+    photos: {},
+  };
+  const options = { bookId, detailed: true };
+  const imports = await Promise.all([
+    importerA.importData(archive, null, options),
+    importerB.importData(archive, null, options),
+  ]);
+  assert.ok(imports.every((result) => result.sections.every((section) => !section.failed)));
+  const [recipe] = cloudDB.dishes.filter((row) => row.bookId === bookId);
+  assert.strictEqual(cloudDB.dishes.filter((row) => row.bookId === bookId).length, 1);
+  assert.strictEqual(cloudDB.categories.filter((row) => row.bookId === bookId).length, 1);
+  const meals = cloudDB.meals.filter((row) => row.bookId === bookId);
+  const logs = cloudDB.cook_logs.filter((row) => row.bookId === bookId);
+  assert.deepStrictEqual([meals.length, logs.length], [3, 3], "同一分钟的两顿饭和已删菜谱的记录都保留，双端恢复不写重");
+  assert.deepStrictEqual(logs.map((log) => meals.find((meal) => meal._id === log.mealId).items[0].qty).sort(), [1, 2, 3]);
+  assert.ok(logs.some((log) => log.dishName === "已删菜谱的菜"));
+  assert.ok(recipe.cover.startsWith(`cloud://test-env.1234/books/${bookId}/`) && cloudFiles[recipe.cover]);
+  assert.ok(cloudFiles[sourceCover], "跨本恢复后，源本仍有自己的独立照片");
+
+  let exportedDuringEdit = false;
+  const refreshedBackup = await svc("export").buildFile({
+    bookId,
+    onProgress(message) {
+      if (exportedDuringEdit || !message.includes("核对")) return;
+      exportedDuringEdit = true;
+      cloudDB.dishes.find((row) => row._id === recipe._id).tips = "正在导出时，家人改了心得";
+    },
+  });
+  assert.ok(exportedDuringEdit && refreshedBackup.sources.every((source) => source.source === "cloud"));
+  assert.strictEqual(JSON.parse(files[refreshedBackup.filePath]).dishes[0].tips, "正在导出时，家人改了心得");
+  ok("备份导出：家人在生成期间改过内容时，复读并导出更新后的数据");
+
+  cloudDB.dishes.push({ _id: "legacy-cross-photo", bookId, name: "旧版跨本引用", cover: sourceCover, createdAt: cookedAt });
+  await svc("store").sync();
+  await svc("dish").removeDish("legacy-cross-photo");
+  await flush();
+  assert.ok(cloudFiles[sourceCover], "删除实际存在的旧跨本引用时，不能删掉源本照片");
+
+  const unreferenced = `cloud://test-env.1234/books/${bookId}/logs/legacy-rejected-save.jpg`;
+  cloudFiles[unreferenced] = { owner: "me", content: "旧版未保存的照片" };
+  const legacyCleanup = await callAs("me", { action: "removeFiles", fileIDs: [sourceCover, unreferenced] });
+  assert.deepStrictEqual([legacyCleanup.ok, legacyCleanup.data.removed], [true, 1]);
+  assert.ok(cloudFiles[sourceCover] && !cloudFiles[unreferenced], "无本本参数的旧版也能清理未入库的照片，保留源引用");
+
+  const beforeCopy = new Set(Object.keys(cloudFiles));
+  loseReplyAfter = "copyBookPhoto";
+  await assert.rejects(svc("api").call("copyBookPhoto", { bookId, fileID: sourceCover }), (err) => ["NETWORK", "TIMEOUT"].includes(err.code));
+  assert.strictEqual(loseReplyAfter, "");
+  const orphanCopies = Object.keys(cloudFiles).filter((id) => !beforeCopy.has(id));
+  assert.strictEqual(orphanCopies.length, 1, "模拟照片确实复制成功，但导入端没有收到文件 ID");
+
+  fileDeleteFailures.add(recipe.cover);
+  try {
+    const beforeDeletion = svc("book").get(bookId);
+    const blocked = await callAs("me", { action: "exitBook", intent: "delete", bookId, revision: beforeDeletion.revision });
+    assert.deepStrictEqual([blocked.ok, blocked.error.code], [false, "PHOTO_CLEANUP_FAILED"]);
+    assert.ok(cloudDB.books.some((row) => row._id === bookId) && cloudDB.dishes.some((row) => row._id === recipe._id));
+    assert.ok(cloudFiles[recipe.cover], "失败的照片还有本本和原记录可供重试");
+  } finally {
+    fileDeleteFailures.delete(recipe.cover);
+  }
+  const summary = await callAs("me", { action: "books" });
+  const deleting = summary.data.books.find((row) => row._id === bookId);
+  const deleted = await callAs("me", { action: "exitBook", intent: "delete", bookId, revision: deleting.revision });
+  assert.deepStrictEqual([deleted.ok, deleted.data.deleted], [true, true]);
+  assert.ok(cloudFiles[sourceCover] && !cloudFiles[recipe.cover]);
+  assert.ok(!cloudFiles[orphanCopies[0]], "删本也应清理丢回包的跨本照片副本");
+  ok("备份与照片：历史份数和关联完整，双端并行恢复不写重，跨本删图独立，删本失败可重试");
+}
+
+async function restoreWhileDeletingRegression() {
+  resetWorkflowFixtures();
+  const books = svc("book");
+  await books.ready();
+  const bookId = await books.create("删本时中止导入", "甲");
+  const revision = books.get(bookId).revision;
+  let conflicts = 0;
+  failDocumentWrite = (collection, operation) => {
+    if (collection === "categories" && operation === "set" && conflicts < 2) {
+      conflicts += 1;
+      return cloudError("document.set:fail -501001 DATABASE_TRANSACTION_CONFLICT database write conflict", -501001);
+    }
+    return null;
+  };
+  try {
+    const retried = await callAs("me", { action: "restoreBackupRow", bookId, collection: "categories", data: { name: "冲突后重试" } });
+    assert.ok(retried.ok && retried.data.inserted);
+    assert.deepStrictEqual([conflicts, cloudDB.categories.filter((row) => row.bookId === bookId).length], [2, 1]);
+  } finally {
+    failDocumentWrite = null;
+  }
+  let openTransaction;
+  const released = new Promise((resolve) => { openTransaction = resolve; });
+  let onPaused;
+  const paused = new Promise((resolve) => { onPaused = resolve; });
+  beforeNextTransaction = () => {
+    onPaused();
+    return released;
+  };
+  const restore = callAs("me", { action: "restoreBackupRow", bookId, collection: "dishes", data: { name: "迟到的恢复" } });
+  await Promise.race([paused, restore]);
+  try {
+    const deleted = await callAs("me", { action: "exitBook", intent: "delete", bookId, revision });
+    assert.ok(deleted.ok && deleted.data.deleted);
+  } finally {
+    openTransaction();
+  }
+  const pending = await restore;
+  assert.deepStrictEqual([pending.ok, pending.error.code], [false, "NOT_MEMBER"]);
+  assert.ok(!cloudDB.dishes.some((row) => row.bookId === bookId));
+  ok("恢复与删本并行：已开始的导入也无法向删除完成的本本写入孤儿记录");
+}
+
+async function legacyBasketAndSwitchRegression() {
+  resetWorkflowFixtures();
+  const books = svc("book");
+  await books.ready();
+  testBookId = await books.create("旧版菜篮回归", "甲");
+  books.switchTo(testBookId);
+  const first = await svc("dish").saveDish({ name: "甲菜" });
+  const second = await svc("dish").saveDish({ name: "乙菜", steps: [{ text: "小火焖", timer: 3 }] });
+  const plan = svc("plan");
+  plan.addMany({ [first._id]: 1, [second._id]: 3 });
+  await plan.sync();
+  await placeOrder();
+  const order = plan.getOrder();
+  const cooked = newPage("pages/cook/index");
+  await cooked.onLoad({ dish: first._id });
+  cooked.onDishDone();
+  cooked.onHide();
+  const serve = newPage("pages/meal/index");
+  await serve.onLoad({ orderId: order.id });
+  const i = serve.data.dishes.findIndex((dish) => dish.dishId === second._id);
+  assert.deepStrictEqual([serve.data.dishes[i].checked, serve.data.dishes[i].qty], [false, 3]);
+  serve.onToggleDish(ev({ i }));
+  assert.deepStrictEqual([serve.data.dishes[i].checked, serve.data.dishes[i].qty], [true, 3], "主动补勾的菜仍用开做时的份数");
+  const dropped = await callAs("me", { action: "editBasket", bookId: testBookId, operation: "drop", ids: [second._id] });
+  assert.ok(dropped.ok);
+  const legacyPatch = await callAs("me", { action: "update", bookId: testBookId, collection: "plans", id: "current",
+    data: { [`items.${first._id}`]: { $op: "remove" } } });
+  assert.ok(legacyPatch.ok);
+  assert.deepStrictEqual(planItems(), {});
+  assert.ok(!planDoc().order, "旧版缓存还有两道菜，但云上删完最后一道时必须撤单");
+  planDoc().order = clone(order); // 模拟升级前已经留下的空订单
+  await plan.sync();
+  plan.add(first._id);
+  await plan.sync();
+  assert.ok(!plan.getOrder(), "向有旧空单的菜篮加菜时不能复用空订单");
+  await placeOrder();
+  assert.notStrictEqual(plan.getOrder().id, order.id);
+  assert.ok((await callAs("me", { action: "remove", bookId: testBookId, collection: "dishes", id: first._id })).ok);
+  assert.deepStrictEqual(planItems(), {});
+  assert.ok(!planDoc().order, "早期客户端删除当前单最后一道菜谱，菜篮和订单都清空");
+  ok("新旧版混用：从菜篮移除最后一道和直接删菜谱都会撤空单");
+
+  const store = svc("store");
+  await store.sync();
+  const cloudCall = wx.cloud.callFunction;
+  let held = false;
+  let openReply;
+  const reply = new Promise((resolve) => { openReply = resolve; });
+  let onPaused;
+  const paused = new Promise((resolve) => { onPaused = resolve; });
+  wx.cloud.callFunction = async (request) => {
+    const result = await cloudCall(request);
+    const actions = request.data.action === "batch" ? request.data.calls : [request.data];
+    if (!held && actions.some((action) => action.action === "load" && action.bookId === testBookId)) {
+      held = true;
+      onPaused();
+      await reply;
+    }
+    return result;
+  };
+  const oldSync = store.sync();
+  await Promise.race([paused, oldSync]);
+  try {
+    books.switchTo(books.personalId());
+    await store.ensureLoaded();
+    cloudDB.dishes.find((row) => row._id === second._id).name = "乙菜改名";
+    books.switchTo(testBookId);
+    await store.sync();
+    assert.strictEqual(store.getDish(second._id).name, "乙菜改名");
+  } finally {
+    openReply();
+    wx.cloud.callFunction = cloudCall;
+  }
+  await oldSync;
+  assert.ok(held);
+  assert.strictEqual(store.getDish(second._id).name, "乙菜改名", "切走又切回后，旧请求的回包不能覆盖新菜名");
+  ok("切换小本本：切回原本后，旧的同步回包不会覆盖新数据");
+
+  const solo = newPage("pages/cook/index");
+  await solo.onLoad({ solo: second._id });
+  solo.onTimerMain(ev({ i: 0 }));
+  const beforeSwitch = calls.length;
+  const clockBefore = timeOffset;
+  try {
+    books.switchTo(books.personalId());
+    timeOffset += 10000;
+    solo.tick();
+    solo.onServe();
+    assert.ok(solo.data.notFound && !solo.hasRunning());
+    assert.ok(!calls.slice(beforeSwitch).some((call) => ["modal", "navigateTo"].includes(call[0])), "切本后旧独立做菜页不能再响铃或去打卡");
+  } finally {
+    timeOffset = clockBefore;
+    solo.onHide();
+  }
+  ok("做菜页：切本后停止旧计时并拦住旧记录入口，补勾也能保留份数");
+}
+
+async function purchasesAfterServingRegression() {
+  resetWorkflowFixtures();
+  const books = svc("book");
+  await books.ready();
+  testBookId = books.currentId();
+  const first = await svc("dish").saveDish({ name: "奶油浓汤", ingredients: [{ name: "牛奶 (全脂, UHT)", amount: "100", unit: "毫升" }] });
+  const other = await svc("dish").saveDish({ name: "烙饼", ingredients: [{ name: "面粉", amount: "50", unit: "克" }] });
+  const plan = svc("plan");
+  plan.addMany({ [first._id]: 1, [other._id]: 1 });
+  await plan.sync();
+  await placeOrder();
+  const today = newPage("pages/today/index");
+  await today.refresh();
+  const { keyOf } = require(path.join(root, "utils/shopping"));
+  const milk = keyOf("牛奶（全脂，UHT）");
+  const flour = keyOf("面粉");
+  await today.onToggleItem(ev({ key: milk }));
+  await today.onToggleItem(ev({ key: flour }));
+  await plan.sync();
+  const remainingFlour = clone(planDoc().checked[flour]);
+  plan.add(first._id);
+  await plan.sync();
+  const serving = newPage("pages/meal/index");
+  await serving.onLoad({ orderId: plan.getOrder().id });
+  const a = serving.data.dishes.findIndex((dish) => dish.dishId === first._id);
+  const b = serving.data.dishes.findIndex((dish) => dish.dishId === other._id);
+  serving.onChangeQty(ev({ i: a, delta: -1 }));
+  serving.onToggleDish(ev({ i: b }));
+  await serving.onSave();
+  assert.deepStrictEqual(planItems(), { [first._id]: 1, [other._id]: 1 });
+  assert.deepStrictEqual(planDoc().checked[flour], remainingFlour, "保留未做菜品的采购数量");
+  await placeOrder();
+  await today.refresh();
+  const milkRow = today.data.shopping.buy.find((row) => row.key === milk);
+  const flourRow = today.data.shopping.buy.find((row) => row.key === flour);
+  assert.deepStrictEqual([milkRow.checked, milkRow.remainingText, flourRow.checked], [false, "100毫升", true], "新单能看到已经用掉的采购量");
+  ok("开饭与采购：只扣本次结算消耗的用量，留在菜篮的其它菜保持采购状态");
+}
+
+async function legacyRestoreRegression() {
+  resetWorkflowFixtures();
+  const books = svc("book");
+  await books.ready();
+  const bookId = await books.create("老备份补导回归", "甲");
+  books.switchTo(bookId);
+  const createdAt = Date.now() - 3600000;
+  const date = require(path.join(root, "utils/log")).dateValue(createdAt);
+  const cover = "cloud://former-env.1234/books/old-book/covers/old-cover.jpg";
+  const dish = { _id: "legacy-target-dish", bookId, name: "旧版恢复的菜", tips: "目标本自己的小贴士", cover, createdAt };
+  const meal = {
+    _id: "legacy-target-meal", bookId, date, createdAt, updatedAt: createdAt, no: 3, meal: "午饭",
+    items: [{ dishId: dish._id, dishName: dish.name, qty: 2 }],
+  };
+  const log = {
+    _id: "legacy-target-log", bookId, dishId: dish._id, dishName: dish.name, mealId: meal._id, mealQty: 2,
+    cookedAt: createdAt, createdAt, updatedAt: createdAt, rating: 4, note: "锅热再下油",
+  };
+  cloudDB.dishes.push(dish);
+  cloudDB.meals.push(meal);
+  cloudDB.cook_logs.push(log);
+
+  const sourceDish = { _id: "archived-recipe", name: dish.name, cover, createdAt };
+  const sourceMeal = Object.assign({}, meal, { _id: "archived-meal", items: [{ dishId: sourceDish._id, dishName: dish.name, qty: 2 }] });
+  const sourceLog = Object.assign({}, log, { _id: "archived-log-a", dishId: sourceDish._id, mealId: sourceMeal._id });
+  const archive = {
+    app: "nashoucai-xiaobenben", format: 1, exportedAt: createdAt, dishes: [sourceDish], meals: [sourceMeal],
+    logs: [sourceLog, Object.assign({}, sourceLog, { _id: "archived-log-b" })],
+    photos: { [cover]: Buffer.from("照片内容").toString("base64") },
+  };
+  const importer = svc("import");
+  const options = { bookId, detailed: true };
+  const imported = await importer.importData(archive, null, options);
+  assert.strictEqual(imported.logsAdded, 1);
+  assert.ok(imported.sections.every((section) => !section.failed));
+  const resultMeal = cloudDB.meals.find((row) => row.backupSourceId === sourceMeal._id);
+  assert.strictEqual(resultMeal._id, meal._id, "旧版落地的整顿应沿用原编号");
+  assert.deepStrictEqual(cloudDB.cook_logs.map((row) => [row.backupSourceId, row.mealId, row.mealQty]), [
+    ["archived-log-a", meal._id, 2], ["archived-log-b", meal._id, 2],
+  ]);
+  assert.strictEqual(cloudDB.cook_logs[0]._id, log._id, "相同内容只能认领一条旧记录");
+  const repaired = cloudDB.dishes.find((row) => row._id === dish._id);
+  assert.strictEqual(repaired.tips, dish.tips);
+  assert.ok(repaired.cover !== cover && cloudFiles[repaired.cover], "同名菜保留内容，跨本引用换成本内副本");
+  assert.strictEqual((await importer.importData(archive, null, options)).logsAdded, 0);
+
+  const lateMeal = Object.assign({}, sourceMeal, { _id: "archived-meal-late", createdAt: createdAt + 1000, no: 4 });
+  const lateLog = Object.assign({}, sourceLog, { _id: "archived-log-late", mealId: lateMeal._id, createdAt: createdAt + 1000 });
+  const withoutMeal = Object.assign({}, archive, { meals: [], logs: [lateLog] });
+  const partial = await importer.importData(withoutMeal, null, options);
+  assert.deepStrictEqual([partial.logsAdded, partial.logsPending], [1, 1]);
+  await importer.importData(Object.assign({}, archive, { meals: [lateMeal], logs: [] }), null, options);
+  const completed = await importer.importData(withoutMeal, null, options);
+  assert.deepStrictEqual([completed.logsAdded, completed.logsLinked, completed.logsPending], [0, 1, 0]);
+  const linked = cloudDB.cook_logs.find((row) => row.backupSourceId === lateLog._id);
+  assert.strictEqual(linked.mealId, cloudDB.meals.find((row) => row.backupSourceId === lateMeal._id)._id);
+  ok("旧版备份补导：认领原记录、补回同一时间的其余记录、保留同名菜内容，整顿可以稍后补关联");
+}
+
+async function historyIntegrityRegression() {
+  resetWorkflowFixtures();
+  const books = svc("book");
+  await books.ready();
+  testBookId = await books.create("历史协作回归", "甲");
+  books.switchTo(testBookId);
+  assert.ok((await callAs("partner", { action: "requestJoin", code: books.current().code, myName: "乙" })).ok);
+  await books.approve(testBookId, await pendingRequestId(testBookId, "乙"));
+  const dishA = await svc("dish").saveDish({ name: "甲菜" });
+  const dishB = await svc("dish").saveDish({ name: "乙菜" });
+  const plan = svc("plan");
+  plan.addMany({ [dishA._id]: 2, [dishB._id]: 1 });
+  await plan.sync();
+  await placeOrder();
+  const order = plan.getOrder();
+  const serving = newPage("pages/meal/index");
+  await serving.onLoad({ orderId: order.id });
+  serving.onPickCook(ev({ name: "甲" }));
+  await serving.onChoosePhoto();
+  await serving.onSave();
+  const [meal] = cloudDB.meals;
+  const initialLogs = clone(cloudDB.cook_logs);
+  const edit = newPage("pages/meal/index");
+  await edit.onLoad({ id: meal._id });
+  edit.onPickCook(ev({ name: "乙" }));
+  edit.onStar(ev({ i: 0, value: 4 }));
+  const lastLog = initialLogs[initialLogs.length - 1];
+  failDocumentWrite = (collection, operation, id) => collection === "cook_logs" && operation === "update" && id === lastLog._id;
+  try {
+    await edit.onSave();
+    assert.deepStrictEqual(cloudDB.cook_logs, initialLogs, "其中一道写失败时，已经处理过的逐道记录也要回滚");
+    assert.strictEqual(cloudDB.meals[0].cook, "甲");
+  } finally {
+    failDocumentWrite = null;
+  }
+  await edit.onChoosePhoto();
+  loseReplyAfter = "editHistoryMeal";
+  await edit.onSave();
+  assert.strictEqual(loseReplyAfter, "", "实际模拟了整顿保存成功后的回包丢失");
+  const updatedMeal = cloudDB.meals[0];
+  assert.ok(updatedMeal.photo !== meal.photo && cloudFiles[updatedMeal.photo]);
+  assert.strictEqual(updatedMeal.cook, "乙");
+
+  const original = cloudDB.cook_logs.find((log) => log.dishId === dishA._id);
+  const firstEditor = newPage("pages/log-edit/index");
+  await firstEditor.onLoad({ id: original._id });
+  launchApp("partner");
+  const partner = svc("book");
+  await partner.ready();
+  partner.switchTo(testBookId);
+  const secondEditor = newPage("pages/log-edit/index");
+  await secondEditor.onLoad({ id: original._id });
+  currentUser = "me";
+  firstEditor.setData({ "form.rating": 5 });
+  await firstEditor.onChoosePhoto();
+  await firstEditor.onSave();
+  const firstPhoto = cloudDB.cook_logs.find((log) => log._id === original._id).photo;
+  currentUser = "partner";
+  secondEditor.onInput(ev({ field: "note" }, { value: "再做时少点盐" }));
+  await secondEditor.onSave();
+  const combined = cloudDB.cook_logs.find((log) => log._id === original._id);
+  assert.deepStrictEqual([combined.rating, combined.photo, combined.note], [5, firstPhoto, "再做时少点盐"]);
+  assert.ok(cloudFiles[firstPhoto]);
+  const correctedDish = await svc("dish").saveDish({ name: "更正后的甲菜" });
+  await svc("log").saveLog({ _id: combined._id, dishId: correctedDish._id });
+  const correctedMeal = newPage("pages/meal/index");
+  await correctedMeal.onLoad({ id: updatedMeal._id });
+  const correctedRow = correctedMeal.data.dishes.find((dish) => dish.id === combined._id);
+  assert.deepStrictEqual([correctedRow.name, correctedRow.qty], [correctedDish.name, 2], "更正菜品后编辑整顿时仍显示原来的份数");
+
+  const ids = cloudDB.cook_logs.map((log) => log._id);
+  const removals = await Promise.all(ids.map((id, index) =>
+    callAs(index ? "me" : "partner", { action: "removeHistoryLog", bookId: testBookId, id })
+  ));
+  assert.ok(removals.every((result) => result.ok && result.data.removed));
+  assert.deepStrictEqual([cloudDB.cook_logs.length, cloudDB.meals.length], [0, 0]);
+  assert.ok(!cloudFiles[updatedMeal.photo] && !cloudFiles[firstPhoto], "两端删完最后两道菜时也能清理整顿照片");
+  assert.strictEqual((await callAs("me", { action: "orderStatus", bookId: testBookId, orderId: order.id })).data.status, "gone");
+  ok("历史记录：整顿事务回滚，丢回包保留已保存照片，两端分别改字段可合并，并行删完不会留下整顿");
+}
+
 staticChecks();
 smoke()
   .then(sharedWorkflowRegression)
   .then(backupRecoveryRegression)
+  .then(backupIntegrityRegression)
+  .then(restoreWhileDeletingRegression)
+  .then(legacyBasketAndSwitchRegression)
+  .then(purchasesAfterServingRegression)
+  .then(legacyRestoreRegression)
+  .then(historyIntegrityRegression)
   .then(() => {
     console.log(failures ? `\n${failures} static check(s) failed` : "\nall checks passed");
     process.exit(failures ? 1 : 0);

@@ -2,7 +2,7 @@
 // 做了哪些菜、整桌照片、心得；每道做了的菜另外在 cook_logs 里各记一条（带 mealId），「做过几次」、日历照常按记录算。
 // 开饭的整顿、单道菜记录和菜篮一起由云端结算。
 const cloud = require("./cloud");
-const db = require("./db");
+const api = require("./api");
 const book = require("./book");
 const store = require("./store");
 const imageService = require("./image");
@@ -10,9 +10,9 @@ const planService = require("./plan");
 const { normalizeLog, dateValue, dateToTime } = require("../utils/log");
 const { normalizeMeal, itemsForMeal } = require("../utils/meal");
 
-const COLLECTION = "meals";
 let focusDate = ""; // 刚记好的那天，记录页打开时直接选中它
 let freshMealId = ""; // 刚记好的这一顿：记录页显示它时盖个「已开饭」的章
+const pendingPhotos = new WeakMap();
 
 async function listMeals() {
   await store.ensureLoaded();
@@ -39,7 +39,7 @@ async function finish(input) {
   const meal = normalizeMeal(result.meal);
   const logs = result.logs.map(normalizeLog);
   const keep = [meal.photo, meal.photoThumb];
-  imageService.remove([].concat(...Array.from(uploads.values(), (f) => [f.cover, f.thumb])).filter((id) => !keep.includes(id)));
+  imageService.remove([].concat(...Array.from(uploads.values(), (f) => [f.cover, f.thumb])).filter((id) => !keep.includes(id)), bookId);
   uploads.clear();
   if (bookId === book.currentId()) {
     store.putMeal(meal);
@@ -51,67 +51,87 @@ async function finish(input) {
   return { meal, logs, repeated: result.repeated };
 }
 
-async function updateOnce(name, id, data) {
-  const res = await db.collection(name).doc(id).update({ data });
-  if (res.stats && res.stats.updated === 0) throw cloud.notWritten();
+const photoPair = ({ photo, photoThumb }) => ({ photo, photoThumb });
+
+function historyChanges(base, next, fields) {
+  const changes = {};
+  fields.forEach((field) => {
+    if (base[field] !== next[field]) changes[field] = { before: base[field], value: next[field] };
+  });
+  if (base.photo !== next.photo || base.photoThumb !== next.photoThumb) {
+    changes.photo = { before: photoPair(base), value: photoPair(next) };
+  }
+  return changes;
 }
 
-// 改一改记好的一顿（记录页、点菜单记录页的「改一改」）。input：
-//   date、meal 哪一顿、cook 掌勺、note 心得、photo 整桌照片（没换是原来的云文件，换了是手机上的临时文件，删了是空的）、
-//   ratings { 记录_id: 分数 }
-// 这顿的每条做菜记录跟着改：日子换了记录也挪过去，掌勺换了原来写着旧掌勺的也换成新的。返回改好的这一顿
-async function update(mealId, input) {
-  await store.ensureLoaded();
-  const old = store.getMeal(mealId);
-  if (!old) throw new Error("这一顿找不到了，可能已经被删掉了");
-  const now = Date.now();
-  const meal = normalizeMeal(Object.assign({}, old, {
-    date: input.date,
-    meal: input.meal,
-    cook: input.cook,
-    note: input.note,
-    photo: input.photo,
-    photoThumb: input.photo === old.photo ? old.photoThumb : "",
-    updatedAt: now,
-  }));
-  const moved = meal.date !== old.date;
-  const cookedAt = meal.date === dateValue(now) ? now : dateToTime(meal.date);
-  const ratings = input.ratings || {};
-  const changed = [];
-  const logs = store.listLogs().filter((l) => l.mealId === mealId).map((l) => {
-    const log = normalizeLog(Object.assign({}, l, {
-      rating: l._id in ratings ? ratings[l._id] : l.rating,
-      cook: l.cook === old.cook ? meal.cook : l.cook,
-      cookedAt: moved ? cookedAt : l.cookedAt,
-    }));
-    if (log.rating !== l.rating || log.cook !== l.cook || log.cookedAt !== l.cookedAt) {
-      log.updatedAt = now;
-      changed.push(log);
-    }
-    return log;
-  });
-  const uploaded = [];
+function uncertainHistoryWrite(err) {
+  return !err.code || ["NETWORK", "TIMEOUT", "SERVER"].includes(err.code);
+}
+
+// 回包不明时保留本次上传，重试仍用原来的文件 ID 和字段基线。
+async function saveHistoryEdit(action, params, editor) {
+  const { changes, bookId } = params;
+  const choice = changes.photo && changes.photo.value.photo;
+  const tempPhoto = choice && !imageService.isCloudFile(choice) ? choice : "";
+  let uploads;
+  let pending;
   try {
-    if (meal.photo && !imageService.isCloudFile(meal.photo)) {
-      const files = await imageService.uploadCover(meal.photo, "logs");
-      uploaded.push(files.cover, files.thumb);
-      meal.photo = files.cover;
-      meal.photoThumb = files.thumb;
+    if (tempPhoto) {
+      if (!pendingPhotos.has(editor)) pendingPhotos.set(editor, new Map());
+      uploads = pendingPhotos.get(editor);
+      pending = uploads.get(tempPhoto);
+      if (!pending) {
+        pending = { files: await imageService.uploadCover(tempPhoto, "logs", bookId), uncertain: false };
+        uploads.set(tempPhoto, pending);
+      }
+      changes.photo.value = { photo: pending.files.cover, photoThumb: pending.files.thumb };
     }
-    await Promise.all(changed.map((l) =>
-      updateOnce("cook_logs", l._id, { rating: l.rating, cook: l.cook, cookedAt: l.cookedAt, updatedAt: l.updatedAt })
-    ));
-    const { date, meal: which, cook, note, photo, photoThumb, updatedAt } = meal;
-    await updateOnce(COLLECTION, mealId, { date, meal: which, cook, note, photo, photoThumb, updatedAt });
+    const result = await api.call(action, params);
+    if (uploads) uploads.delete(tempPhoto);
+    return result;
   } catch (err) {
-    imageService.remove(uploaded);
-    store.sync().catch(() => {}); // 可能改上了一部分，以云上的为准
-    throw cloud.explain(err);
+    const explained = cloud.explain(err);
+    if (pending) {
+      if (uncertainHistoryWrite(explained)) pending.uncertain = true;
+      if (!pending.uncertain) {
+        uploads.delete(tempPhoto);
+        imageService.remove([pending.files.cover, pending.files.thumb], bookId);
+      }
+    }
+    if (bookId === book.currentId()) await store.sync().catch(() => {});
+    throw explained;
   }
-  const keep = [meal.photo, meal.photoThumb];
-  imageService.remove([old.photo, old.photoThumb].filter((f) => f && keep.indexOf(f) < 0));
-  store.putMeal(meal);
-  logs.forEach((l) => store.putLog(l));
+}
+
+// 改一改记好的一顿。页面传入打开表单时的值，家人在此期间改过的其他字段会保留。
+async function update(mealId, input, editor) {
+  await store.ensureLoaded();
+  const bookId = editor ? editor.bookId : book.currentId();
+  if (bookId !== book.currentId()) throw new Error("已经切到另一本，请重新打开这顿记录");
+  const old = editor ? editor.meal : store.getMeal(mealId);
+  if (!old || old._id !== mealId) throw new Error("这一顿找不到了，可能已经被删掉了");
+  const next = normalizeMeal(Object.assign({}, old, input, {
+    photoThumb: input.photo === undefined || input.photo === old.photo ? old.photoThumb : "",
+  }));
+  const changes = historyChanges(old, next, ["date", "meal", "cook", "note"]);
+  const priorRatings = editor
+    ? editor.ratings || {}
+    : Object.fromEntries(store.listLogs().filter((log) => log.mealId === mealId).map((log) => [log._id, log.rating]));
+  const ratings = {};
+  Object.entries(input.ratings || {}).forEach(([id, value]) => {
+    if (Object.prototype.hasOwnProperty.call(priorRatings, id) && priorRatings[id] !== value) {
+      ratings[id] = { before: priorRatings[id], value };
+    }
+  });
+  const cookedAt = dateToTime(next.date);
+  const result = await saveHistoryEdit("editHistoryMeal", {
+    bookId, id: mealId, changes, ratings, cookedAt, timezoneOffset: new Date(cookedAt).getTimezoneOffset(),
+  }, editor || input);
+  const meal = normalizeMeal(result.meal);
+  if (bookId === book.currentId()) {
+    store.putMeal(meal);
+    result.logs.forEach((log) => store.putLog(log));
+  }
   return meal;
 }
 
@@ -127,20 +147,6 @@ async function reorder(mealId) {
   const n = Object.keys(counts).length;
   if (n) planService.addMany(counts);
   return n;
-}
-
-// 一顿饭的记录都删光了：这一顿和它的整桌照片也删掉（log.js 删记录时调用）
-async function removeIfEmpty(mealId) {
-  if (!mealId || store.listLogs().some((l) => l.mealId === mealId)) return;
-  const meal = store.getMeal(mealId);
-  if (!meal) return;
-  try {
-    await db.collection(COLLECTION).doc(mealId).remove();
-  } catch (err) {
-    return; // 删不掉也不影响使用，记录页不会显示没有菜的一顿
-  }
-  store.removeMeal(mealId);
-  imageService.remove([meal.photo, meal.photoThumb]);
 }
 
 // 打开记录页时选中哪天（「点菜单记录」里点「在记录里看」）
@@ -162,4 +168,4 @@ function takeFreshMeal() {
   return id;
 }
 
-module.exports = { listMeals, finish, update, reorder, removeIfEmpty, setFocusDate, takeFocusDate, takeFreshMeal };
+module.exports = { listMeals, finish, update, reorder, setFocusDate, takeFocusDate, takeFreshMeal, historyChanges, saveHistoryEdit, uncertainHistoryWrite };

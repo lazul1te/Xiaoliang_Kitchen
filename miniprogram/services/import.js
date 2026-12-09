@@ -2,13 +2,13 @@
 const api = require("./api");
 const book = require("./book");
 const cloud = require("./cloud");
-const db = require("./db");
 const store = require("./store");
 const imageService = require("./image");
 const pantryService = require("./pantry");
 const wishService = require("./wish");
 const planService = require("./plan");
 const { photoReferences } = require("./export");
+const { newId } = require("../utils/id");
 const { normalizeLog, timeOf } = require("../utils/log");
 const { normalizeMeal } = require("../utils/meal");
 const { normalizeDish, parseDuration } = require("../utils/dish");
@@ -16,7 +16,7 @@ const { normalizeDish, parseDuration } = require("../utils/dish");
 const APP = "nashoucai-xiaobenben";
 const FORMAT = 1;
 const UNCATEGORIZED = "未分类";
-const PHOTO_BATCH = 100;
+const CLOUD_PHOTO = /^cloud:\/\/[^/]+\/(?:books\/([\w-]+)\/)?(?:covers|thumbs|steps|logs|wishes)\/[^/]+$/;
 
 const array = (v) => (Array.isArray(v) ? v : []);
 const record = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {});
@@ -178,44 +178,6 @@ async function inspect(raw) {
   };
 }
 
-// 验证文件里没打包的原图。检查失败时保留引用，明确提示这部分尚未核实。
-async function preparePhotos(data, fs, temps, assertTarget) {
-  const photos = record(data.photos);
-  const referenced = photoReferences(data.dishes, array(data.logs), array(data.wishes), array(data.meals));
-  const withContent = new Set(referenced.filter((ref) => isPhotoContent(photos[ref])));
-  const refs = referenced.filter((ref) => !withContent.has(ref));
-  const missing = new Set(refs.filter((ref) => !imageService.isCloudFile(ref)));
-  const cloudRefs = refs.filter(imageService.isCloudFile);
-  let unchecked = 0;
-  for (let i = 0; i < cloudRefs.length; i += PHOTO_BATCH) {
-    assertTarget();
-    const ids = cloudRefs.slice(i, i + PHOTO_BATCH);
-    try {
-      const res = await api.call("urls", { fileIDs: ids });
-      const unavailable = new Set(array(res.missing).concat(array(res.denied)));
-      ids.forEach((id) => {
-        if (unavailable.has(id)) missing.add(id);
-        else if (!res.urls || !res.urls[id]) unchecked += 1;
-      });
-    } catch (err) {
-      unchecked += ids.length;
-    }
-  }
-  const paths = new Map();
-  const toLocal = (ref) => {
-    if (withContent.has(ref)) {
-      if (paths.has(ref)) return paths.get(ref);
-      const path = `${wx.env.USER_DATA_PATH}/import-${temps.length}.jpg`;
-      temps.push(path);
-      fs.writeFileSync(path, photos[ref], "base64");
-      paths.set(ref, path);
-      return path;
-    }
-    return imageService.isCloudFile(ref) && !missing.has(ref) ? ref : "";
-  };
-  return { toLocal, unavailable: missing.size, unchecked };
-}
-
 function makeReport() {
   const section = (label) => ({ label, written: 0, skipped: 0, failed: 0, message: "" });
   return {
@@ -243,31 +205,116 @@ async function restoreRows(rows, section, assertTarget, restore) {
   }
 }
 
-async function withUploads(toLocal, assertTarget, save) {
-  const uploaded = [];
-  const cover = async (ref, folder) => {
-    const path = toLocal(ref);
-    if (!path || imageService.isCloudFile(path)) return { cover: path, thumb: "" };
+function ownsPhoto(id, bookId) {
+  const match = typeof id === "string" && CLOUD_PHOTO.exec(id);
+  return !!match && (match[1] || "legacy") === bookId;
+}
+
+function restoreWriter({ bookId, assertTarget, photos }) {
+  const missing = new Set();
+  const retryable = new Set();
+  const refsOf = (collection, data) => collection === "dishes"
+    ? [data.cover, ...array(data.steps).map((step) => step.image)]
+    : [data.photo];
+  const savedRefs = (row) => row ? [row.cover, row.coverThumb, row.photo, row.photoThumb, ...array(row.steps).map((s) => s && s.image)] : [];
+  const removeUploads = (ids) => ids.length ? imageService.remove(ids, bookId).catch(() => {}) : Promise.resolve();
+
+  async function restorePhoto(ref, folder, uploaded) {
+    if (!ref) return { cover: "", thumb: "" };
     assertTarget();
-    const files = await imageService.uploadCover(path, folder);
-    uploaded.push(files.cover, files.thumb);
-    return files;
-  };
-  const step = async (ref) => {
-    const path = toLocal(ref);
-    if (!path || imageService.isCloudFile(path)) return path;
-    assertTarget();
-    const fileID = await imageService.uploadPhoto(path);
-    uploaded.push(fileID);
-    return fileID;
-  };
-  try {
-    return await save(cover, step);
-  } catch (err) {
-    // 网络错误可能发生在写入已经成功之后，此时要保留记录引用的照片。
-    const error = cloud.explain(err);
-    if (uploaded.length && error.code !== "NETWORK" && error.code !== "TIMEOUT") await imageService.remove(uploaded);
-    throw err;
+    let path = "";
+    let fs;
+    try {
+      const base64 = photos[ref];
+      if (isPhotoContent(base64)) {
+        fs = wx.getFileSystemManager();
+        path = `${wx.env.USER_DATA_PATH}/import-${newId()}.jpg`;
+        fs.writeFileSync(path, base64, "base64");
+        const files = folder === "steps"
+          ? { cover: await imageService.uploadPhoto(path, bookId), thumb: "" }
+          : await imageService.uploadCover(path, folder, bookId);
+        uploaded.push(files.cover, files.thumb);
+        return files;
+      }
+      if (imageService.isCloudFile(ref)) {
+        // 同一本的两条记录也需要各用一份照片，删除一条时才不会影响另一条。
+        const { fileID } = await api.call("copyBookPhoto", { bookId, fileID: ref, independent: true });
+        if (ownsPhoto(fileID, bookId) && fileID !== ref) {
+          uploaded.push(fileID);
+          return { cover: fileID, thumb: "" };
+        }
+      }
+      missing.add(ref);
+    } catch (err) {
+      assertTarget();
+      if (["NOT_MEMBER", "BOOK_DELETING"].includes(err.code)) throw err;
+      retryable.add(ref);
+    } finally {
+      if (path) {
+        try {
+          fs.unlinkSync(path);
+        } catch (err) {} // 临时图片可能没有写进来。
+      }
+    }
+    return { cover: "", thumb: "" };
+  }
+
+  async function write(collection, data, identity = {}) {
+    const payload = Object.assign({ collection, bookId, data }, identity);
+    const folder = collection === "dishes" ? "covers" : (collection === "wishes" ? "wishes" : "logs");
+    const uploaded = [];
+    let sending = false;
+    try {
+      let replaced = [];
+      if (refsOf(collection, data).some(Boolean)) {
+        const { photos, rowId } = await api.call("restoreBackupRow", Object.assign({ preview: true }, payload));
+        payload.previewRowId = rowId;
+        replaced = photos.missing || [];
+        const [full, thumb] = collection === "dishes" ? ["cover", "coverThumb"] : ["photo", "photoThumb"];
+        const files = photos.needsPhoto ? await restorePhoto(data[full], folder, uploaded) : {};
+        payload.data = Object.assign({}, data, { [full]: files.cover || "", [thumb]: files.thumb || "" });
+        if (collection === "dishes") {
+          payload.data.steps = [];
+          for (const [i, step] of array(data.steps).entries()) {
+            const files = photos.steps.includes(i) ? await restorePhoto(step.image, "steps", uploaded) : {};
+            payload.data.steps.push(Object.assign({}, step, { image: files.cover || "" }));
+          }
+        }
+      }
+      assertTarget();
+      sending = true;
+      const result = await api.call("restoreBackupRow", Object.assign(payload, { missing: replaced }));
+      const kept = new Set(savedRefs(result.row));
+      await removeUploads(uploaded.filter((id) => id && !kept.has(id)));
+      return result;
+    } catch (err) {
+      // 超时或回包丢失时，数据库可能已经使用了这些照片。
+      if (!sending || !["NETWORK", "TIMEOUT", "SERVER"].includes(cloud.explain(err).code)) {
+        await removeUploads(uploaded.filter(Boolean));
+      }
+      throw err;
+    }
+  }
+
+  return { write, missing, retryable };
+}
+
+const idOf = (value) => String(value || "").trim();
+
+function sourceIdentity(data, row, i) {
+  if (idOf(row._id)) return idOf(row._id);
+  // 手写或早期文件可能没有原始编号。同一份文件可安全重试，列表中不同位置仍是不同记录。
+  return JSON.stringify([data.exportedAt || 0, idOf(data.bookName).slice(0, 120), i, Number(row.createdAt) || 0,
+    row.date || "", timeOf(row.cookedAt), idOf(row.dishId), idOf(row.mealId)]);
+}
+
+const originalDates = (row) => ({ createdAt: Number(row.createdAt) || 0, updatedAt: Number(row.updatedAt) || 0 });
+
+function updateCache(index, saved, put) {
+  const previous = index.get(saved.row._id);
+  if (saved.written || !previous || Number(saved.row.updatedAt) > previous.updatedAt) {
+    index.set(saved.row._id, saved.row);
+    put(saved.row);
   }
 }
 
@@ -296,26 +343,21 @@ async function importData(data, onProgress, { bookId, detailed = false } = {}) {
   if (restoring) throw new Error("正在导入，等这次完成再试");
   restoring = true;
   const progress = onProgress || (() => {});
-  const temps = [];
-  let fs;
 
   try {
     const target = await targetBook(bookId);
     const assertTarget = () => checkTarget(target._id);
-    const collection = (name) => db.collection(name, target._id);
     await store.sync();
     assertTarget();
-    fs = wx.getFileSystemManager();
-    progress("正在检查备份里的照片…");
-    const photos = await preparePhotos(data, fs, temps, assertTarget);
+    const writer = restoreWriter({ bookId: target._id, assertTarget, photos: record(data.photos) });
     const report = makeReport();
     const dishes = data.dishes.filter(nameOf);
     const existingDishes = store.listDishes();
     const names = new Map(existingDishes.map((d) => [d.name, d._id]));
-    const targetIds = new Set(existingDishes.map((d) => d._id));
-    const sourceIds = new Set(dishes.map((d) => d._id).filter(Boolean));
+    const currentDishes = new Map(existingDishes.map((d) => [d._id, d]));
+    const sourceIds = new Set(dishes.map((d) => idOf(d._id)).filter(Boolean));
     const dishMap = new Map();
-    const dishId = (id) => (id && (dishMap.get(id) || (targetIds.has(id) ? id : ""))) || "";
+    const dishId = (id) => dishMap.get(id) || (currentDishes.has(id) ? id : "");
     const blockingDish = (id) => sourceIds.has(id) && !dishId(id);
 
     // 分类按备份顺序补齐，包含空分类。无分类的新菜延续「未分类」的导入规则。
@@ -330,125 +372,105 @@ async function importData(data, onProgress, { bookId, detailed = false } = {}) {
     await restoreRows([...categoryList], report.categories, assertTarget, async (name) => {
       if (categories.has(name)) return false;
       progress(`正在恢复分类「${name}」`);
-      const category = { name, sort: ++sort, createdAt: Date.now() };
-      const { _id } = await collection("categories").add({ data: category });
-      categories.set(name, _id);
-      if (book.currentId() === target._id) store.setCategories(store.listCategories().concat(Object.assign(category, { _id })));
-      return true;
+      const saved = await writer.write("categories", { name, sort: ++sort, createdAt: Date.now() });
+      assertTarget();
+      categories.set(name, saved.row._id);
+      const previous = store.listCategories();
+      if (!previous.some((c) => c._id === saved.row._id)) store.setCategories(previous.concat(saved.row));
+      return saved.written;
     });
 
+    let dishesAdded = 0;
     await restoreRows(dishes, report.dishes, assertTarget, async (d, i) => {
       const name = nameOf(d);
-      if (names.has(name)) {
-        dishMap.set(d._id, names.get(name));
-        return false;
-      }
+      const targetId = names.get(name);
       const categoryId = categories.get(dishCategory(d));
-      if (!categoryId) throw new Error(`先恢复分类「${dishCategory(d)}」，再补导这道菜`);
+      if (!targetId && !categoryId) throw new Error(`先恢复分类「${dishCategory(d)}」，再补导这道菜`);
       progress(`正在导入第 ${i + 1}/${dishes.length} 道菜：${name}`);
-      // 明确指定目标本，避免上传照片期间换本后把菜写到另一个本本。
-      await withUploads(photos.toLocal, assertTarget, async (cover, step) => {
-        const files = await cover(d.cover, "covers");
-        const steps = [];
-        for (const st of array(d.steps).filter(Boolean)) {
-          steps.push(Object.assign({}, st, { image: await step(st.image) }));
-        }
-        const dish = normalizeDish(Object.assign({}, d, {
-          name,
-          categoryId,
-          cover: files.cover,
-          coverThumb: files.thumb,
-          steps,
-          sample: false,
-          updatedAt: Date.now(),
-        }));
-        delete dish._id;
-        assertTarget();
-        const { _id } = await collection("dishes").add({ data: dish });
-        dishMap.set(d._id, _id);
-        names.set(name, _id);
-        if (book.currentId() === target._id) store.putDish(Object.assign(dish, { _id }));
-      });
-      return true;
+      const dish = normalizeDish(Object.assign({}, d, { name, categoryId, coverThumb: "", sample: false, updatedAt: Date.now() }));
+      const saved = await writer.write("dishes", dish, { existingId: targetId });
+      assertTarget();
+      dishMap.set(idOf(d._id), saved.row._id);
+      names.set(name, saved.row._id);
+      updateCache(currentDishes, saved, store.putDish);
+      if (saved.inserted) dishesAdded += 1;
+      return saved.written;
     });
 
     const mealMap = new Map();
+    const mealItems = new Map();
+    const currentMeals = new Map(store.listMeals().map((meal) => [meal._id, meal]));
     const meals = array(data.meals);
-    const mealTimes = new Map(store.listMeals().map((m) => [`${m.date}/${m.createdAt}`, m._id]));
+    const logs = array(data.logs);
+    const logsForMeal = new Map();
+    for (const log of logs.filter(Boolean)) {
+      const id = idOf(log.mealId);
+      if (!id) continue;
+      if (!logsForMeal.has(id)) logsForMeal.set(id, []);
+      logsForMeal.get(id).push(log);
+    }
     await restoreRows(meals, report.meals, assertTarget, async (source, i) => {
+      if (!source) return false;
       const m = normalizeMeal(record(source));
-      if (m.items.some((it) => blockingDish(it.dishId))) throw new Error("先恢复这顿饭关联的菜谱，再补导这顿饭");
-      const items = m.items.map((it) => Object.assign({}, it, { dishId: dishId(it.dishId) })).filter((it) => it.dishId);
-      if (!items.length) return false;
-      const timeKey = `${m.date}/${m.createdAt}`;
-      if (mealTimes.has(timeKey)) {
-        mealMap.set(m._id, mealTimes.get(timeKey));
-        return false;
+      const related = logsForMeal.get(m._id) || [];
+      if (!m.items.length) {
+        m.items = related.map((log) => ({ dishId: idOf(log.dishId), dishName: idOf(log.dishName), qty: parseInt(log.mealQty, 10) || 1 }))
+          .filter((item) => item.dishId || item.dishName);
+        if (!m.items.length) return false;
       }
+      mealItems.set(m._id, m.items);
+      if (m.items.some((it) => blockingDish(it.dishId))) throw new Error("先恢复这顿饭关联的菜谱，再补导这顿饭");
       progress(`正在导入第 ${i + 1}/${meals.length} 顿饭`);
-      await withUploads(photos.toLocal, assertTarget, async (cover) => {
-        const files = await cover(m.photo, "logs");
-        const meal = Object.assign({}, m, { items, photo: files.cover, photoThumb: files.thumb });
-        delete meal._id;
-        assertTarget();
-        const { _id } = await collection("meals").add({ data: meal });
-        mealMap.set(m._id, _id);
-        mealTimes.set(timeKey, _id);
-        if (book.currentId() === target._id) store.putMeal(Object.assign(meal, { _id }));
+      const items = m.items.map((it) => {
+        const id = dishId(it.dishId);
+        const log = related.find((record) => idOf(record.dishId) === it.dishId);
+        const name = it.dishName || idOf(log && log.dishName) || (currentDishes.get(id) || {}).name || "";
+        return Object.assign({}, it, { sourceDishId: it.dishId, sourceDishName: it.dishName, dishId: id, dishName: name });
       });
-      return true;
+      const saved = await writer.write("meals", Object.assign({}, m, { items, photoThumb: "" }), {
+        sourceId: sourceIdentity(data, source, i), legacy: originalDates(source),
+      });
+      assertTarget();
+      if (m._id) mealMap.set(m._id, saved.row._id);
+      updateCache(currentMeals, saved, store.putMeal);
+      return saved.written;
     });
 
-    const logs = array(data.logs);
-    const byDish = new Map();
-    const rememberLog = (log) => {
-      if (!byDish.has(log.dishId)) byDish.set(log.dishId, []);
-      byDish.get(log.dishId).push(log);
-    };
-    store.listLogs().forEach(rememberLog);
+    let logsAdded = 0;
     let logsLinked = 0;
+    let logsPending = 0;
+    const currentLogs = new Map(store.listLogs().map((log) => [log._id, log]));
     await restoreRows(logs, report.logs, assertTarget, async (l, i) => {
       if (!l) return false;
-      const id = dishId(l.dishId);
-      if (!id) return false;
+      const originalDishId = idOf(l.dishId);
+      const originalMealId = idOf(l.mealId) || idOf(l.pendingMealId);
+      if (blockingDish(originalDishId)) throw new Error("先恢复关联的菜谱，再补导这条做菜记录");
+      const id = dishId(originalDishId);
       const cookedAt = timeOf(l.cookedAt);
-      const matching = byDish.get(id) || [];
-      const same = matching.find((x) => x.cookedAt === cookedAt);
-      const mealId = mealMap.get(l.mealId) || "";
-      const pendingMealImport = JSON.stringify([Number(data.exportedAt) || 0, data.bookName || "", l._id || "", l.mealId || "", l.dishId, cookedAt]);
-      if (same || matching.some((x) => Math.abs(x.cookedAt - cookedAt) < 60 * 1000)) {
-        if (!same || same.mealId || !mealId) return false;
-        const original = await db.findOne("cook_logs", same._id, target._id);
-        // 只修复这份备份先前写入、当时还没有整顿记录的做菜记录。
-        if (!original || original.mealId || original.pendingMealImport !== pendingMealImport) return false;
-        assertTarget();
-        const data = { mealId, pendingMealImport: db.command().remove() };
-        const res = await collection("cook_logs").doc(same._id).update({ data });
-        if (!res.stats.updated) throw cloud.notWritten();
-        Object.assign(same, { mealId, mealQty: original.mealQty });
-        logsLinked += 1;
-        if (book.currentId() === target._id) store.putLog(same);
-        return true;
-      }
+      const mealId = mealMap.get(originalMealId) || "";
+      const items = mealItems.get(originalMealId) || [];
+      const prefix = `${originalMealId}-`;
+      const sourceLogId = idOf(l._id);
+      const suffix = originalMealId && sourceLogId.startsWith(prefix) ? sourceLogId.slice(prefix.length) : "";
+      const slot = /^[1-9]\d*$/.test(suffix) ? Number(suffix) - 1 : -1;
+      const item = items[slot] || items.find((it) => it.dishId === originalDishId) || {};
+      const recipe = currentDishes.get(id);
+      const name = idOf(l.dishName) || item.dishName || (recipe && recipe.name);
+      const legacyPending = originalMealId && JSON.stringify([Number(data.exportedAt) || 0, data.bookName || "", l._id || "", l.mealId || "", l.dishId, cookedAt]);
       progress(`正在导入做菜记录 ${i + 1}/${logs.length}`);
-      await withUploads(photos.toLocal, assertTarget, async (cover) => {
-        const files = await cover(l.photo, "logs");
-        const dish = store.getDish(id);
-        const log = normalizeLog(Object.assign({}, l, { dishId: id, dishName: dish ? dish.name : l.dishName, mealId, photo: files.cover, photoThumb: files.thumb }));
-        const doc = Object.assign({}, log);
-        delete doc._id;
-        if (l.mealId && !mealId) {
-          doc.pendingMealImport = pendingMealImport;
-          const qty = parseInt(l.mealQty, 10);
-          if (qty > 0) doc.mealQty = qty;
-        }
-        assertTarget();
-        const { _id } = await collection("cook_logs").add({ data: doc });
-        log._id = _id;
-        rememberLog(log);
-        if (book.currentId() === target._id) store.putLog(log);
+      const log = normalizeLog(Object.assign({}, l, { dishId: id, dishName: name, mealId, photoThumb: "" }));
+      const mealQty = parseInt(l.mealQty, 10) || item.qty;
+      if (mealQty > 0) log.mealQty = mealQty;
+      const saved = await writer.write("cook_logs", Object.assign(log, { sourceDishId: originalDishId, sourceMealId: originalMealId }), {
+        sourceId: sourceIdentity(data, l, i), legacyPending,
+        legacy: Object.assign(originalDates(l), { dishName: recipe ? recipe.name : idOf(l.dishName), mealQty: parseInt(l.mealQty, 10) || 0 }),
       });
-      return true;
+      assertTarget();
+      updateCache(currentLogs, saved, store.putLog);
+      if (saved.inserted) logsAdded += 1;
+      if (saved.linked) logsLinked += 1;
+      if (saved.pending) logsPending += 1;
+      return saved.written;
     });
 
     const pantry = Object.values(record(data.pantry)).filter(nameOf);
@@ -467,23 +489,14 @@ async function importData(data, onProgress, { bookId, detailed = false } = {}) {
 
     const wishes = array(data.wishes).filter(nameOf);
     if (wishes.length) {
-      try {
-        await wishService.sync();
-        assertTarget();
-        const wishNames = new Set(wishService.list().map((w) => nameOf(w)));
-        await restoreRows(wishes, report.wishes, assertTarget, async (w, i) => {
-          const name = nameOf(w);
-          if (wishNames.has(name) || names.has(name)) return false;
-          progress(`正在导入想吃清单 ${i + 1}/${wishes.length}`);
-          await wishService.save(Object.assign({}, w, { key: "", name, photo: photos.toLocal(w.photo) }), { bookId: target._id });
-          wishNames.add(name);
-          return true;
-        });
-      } catch (err) {
-        assertTarget();
-        report.wishes.failed = wishes.length;
-        report.wishes.message = cloud.explain(err).message;
-      }
+      await restoreRows(wishes, report.wishes, assertTarget, async (w, i) => {
+        if (names.has(nameOf(w))) return false;
+        progress(`正在导入想吃清单 ${i + 1}/${wishes.length}`);
+        const saved = await writer.write("wishes", { name: nameOf(w), note: idOf(w.note), photo: idOf(w.photo), createdAt: Number(w.createdAt) || Date.now() });
+        return saved.written;
+      });
+      assertTarget();
+      await wishService.sync().catch(() => {});
     }
 
     if (hasPlan(data.plan)) {
@@ -507,25 +520,21 @@ async function importData(data, onProgress, { bookId, detailed = false } = {}) {
 
     assertTarget();
     const result = {
-      added: report.dishes.written,
-      skipped: report.dishes.skipped,
-      logsAdded: report.logs.written - logsLinked,
+      added: dishesAdded,
+      skipped: report.dishes.skipped + report.dishes.written - dishesAdded,
+      logsAdded,
       logsError: report.logs.message || report.meals.message,
     };
     return detailed
       ? Object.assign(result, {
           sections: Object.entries(report).map(([key, section]) => Object.assign({ key }, section)),
-          unavailablePhotos: photos.unavailable,
-          uncheckedPhotos: photos.unchecked,
+          unavailablePhotos: writer.missing.size,
+          uncheckedPhotos: writer.retryable.size,
           logsLinked,
+          logsPending,
         })
       : result;
   } finally {
-    temps.forEach((path) => {
-      try {
-        fs.unlinkSync(path);
-      } catch (err) {}
-    });
     restoring = false;
   }
 }
